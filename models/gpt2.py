@@ -1,5 +1,7 @@
 import torch
 from torch import nn
+from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 from transformers import GPT2Model as OpenAIGPT2Model
 
 from config import GPT2Config
@@ -9,34 +11,24 @@ from utils import get_extended_attention_mask
 
 
 class GPT2Model(GPTPreTrainedModel):
-  """
-  The GPT model returns the final embeddings for each token in a sentence.
-
-  The model consists of:
-  1. Embedding layers (used in self.embed).
-  2. A stack of n GPT layers (used in self.encode).
-  3. A linear transformation layer for the [CLS] token (used in self.forward, as given).
-  """
+  """GPT-2 decoder returning all token features and the final valid token."""
 
   def __init__(self, config):
     super().__init__(config)
     self.config = config
 
     # Embedding layers.
-    self.word_embedding = nn.Embedding(config.vocab_size, config.hidden_size, padding_idx=config.pad_token_id)
+    # Padding is identified by the mask. Token 0 is a real GPT-2 vocabulary item.
+    self.word_embedding = nn.Embedding(config.vocab_size, config.hidden_size)
     self.pos_embedding = nn.Embedding(config.max_position_embeddings, config.hidden_size)
     self.embed_dropout = nn.Dropout(config.hidden_dropout_prob)
 
     # Register position_ids (1, len position emb) to buffer because it is a constant.
     position_ids = torch.arange(config.max_position_embeddings).unsqueeze(0)
-    self.register_buffer('position_ids', position_ids)
+    self.register_buffer('position_ids', position_ids, persistent=False)
 
     # GPT-2 layers.
     self.gpt_layers = nn.ModuleList([GPT2Layer(config) for _ in range(config.num_hidden_layers)])
-
-    # [CLS] token transformations.
-    self.pooler_dense = nn.Linear(config.hidden_size, config.hidden_size)
-    self.pooler_af = nn.Tanh()
 
     # Final layer norm.
     self.final_layer_norm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
@@ -44,23 +36,11 @@ class GPT2Model(GPTPreTrainedModel):
     self.init_weights()
 
   def embed(self, input_ids):
-    input_shape = input_ids.size()
-    seq_length = input_shape[1]
-
-    inputs_embeds = None
-
-    ### YOUR CODE HERE
-    raise NotImplementedError
-
-
-    pos_ids = self.position_ids[:, :seq_length]
-    pos_embeds = None
-
-    ### TODO: Use pos_ids to get position embedding from self.pos_embedding into pos_embeds.
-    ###       Then, add two embeddings together; then apply dropout and return.
-    ### YOUR CODE HERE
-    raise NotImplementedError
-
+    seq_length = input_ids.size(1)
+    if not 0 < seq_length <= self.config.max_position_embeddings:
+      raise ValueError(f"Sequence length must be in [1, {self.config.max_position_embeddings}]")
+    positions = self.position_ids[:, :seq_length]
+    return self.embed_dropout(self.word_embedding(input_ids) + self.pos_embedding(positions))
 
   def encode(self, hidden_states, attention_mask):
     """
@@ -74,9 +54,11 @@ class GPT2Model(GPTPreTrainedModel):
     extended_attention_mask: torch.Tensor = get_extended_attention_mask(attention_mask, self.dtype)
 
     # Pass the hidden states through the encoder layers.
-    for i, layer_module in enumerate(self.gpt_layers):
-      # Feed the encoding from the last bert_layer to the next.
-      hidden_states = layer_module(hidden_states, extended_attention_mask)
+    for layer in self.gpt_layers:
+      if self.training and self.config.gradient_checkpointing:
+        hidden_states = checkpoint(layer, hidden_states, extended_attention_mask, use_reentrant=False)
+      else:
+        hidden_states = layer(hidden_states, extended_attention_mask)
 
     return hidden_states
 
@@ -85,16 +67,20 @@ class GPT2Model(GPTPreTrainedModel):
     input_ids: [batch_size, seq_len], seq_len is the max length of the batch
     attention_mask: same size as input_ids, 1 represents non-padding tokens, 0 represents padding tokens
     """
-    # Get the embedding for each input token.
+    if input_ids.ndim != 2 or input_ids.shape != attention_mask.shape:
+      raise ValueError("input_ids and attention_mask must both have shape [batch_size, seq_len]")
     embedding_output = self.embed(input_ids=input_ids)
 
     # Feed to a transformer (a stack of GPTLayers).
     sequence_output = self.encode(embedding_output, attention_mask=attention_mask)
     sequence_output = self.final_layer_norm(sequence_output)
 
-    # Get the hidden state of the final token.
-    last_non_pad_idx = attention_mask.sum(dim=1) - 1  # Subtract 1 to get last index
-    last_token = sequence_output[torch.arange(sequence_output.shape[0]), last_non_pad_idx]
+    # Select the rightmost valid token even for left padding or gaps.
+    positions = self.position_ids[:, :input_ids.size(1)]
+    last_idx = positions.masked_fill(~attention_mask.bool(), -1).amax(dim=1)
+    rows = torch.arange(input_ids.size(0), device=input_ids.device)
+    last_token = sequence_output[rows, last_idx.clamp_min(0)]
+    last_token = last_token.masked_fill((last_idx < 0).unsqueeze(-1), 0.0)
 
     return {'last_hidden_state': sequence_output, 'last_token': last_token}
 
@@ -105,50 +91,51 @@ class GPT2Model(GPTPreTrainedModel):
 
       return hidden_state(s) * E^T
     """
-    ### YOUR CODE HERE
-    raise NotImplementedError
-
+    return F.linear(hidden_state, self.word_embedding.weight)
 
   @classmethod
-  def from_pretrained(cls, model='gpt2', d=768, l=12, num_heads=12):
-    gpt_model = OpenAIGPT2Model.from_pretrained(model).eval()
-    our_model = GPT2Model(GPT2Config(hidden_size=d, num_hidden_layers=l,num_attention_heads=num_heads,
-                                     intermediate_size=d*3)).eval()
+  @torch.no_grad()
+  def from_pretrained(cls, model='gpt2', d=None, l=None, num_heads=None, *, local_files_only=False):
+    """Read GPT-2 weights, then copy them into the course model's own layers."""
+    source, info = OpenAIGPT2Model.from_pretrained(
+      model, local_files_only=local_files_only, output_loading_info=True
+    )
+    if info['missing_keys']:
+      raise ValueError(f"Missing GPT-2 weights: {info['missing_keys']}")
 
-    # Load word and positional embeddings.
-    our_model.word_embedding.load_state_dict(gpt_model.wte.state_dict())
-    our_model.pos_embedding.load_state_dict(gpt_model.wpe.state_dict())
+    cfg = source.config
+    for name, expected, actual in (('hidden_size', d, cfg.n_embd),
+                                    ('num_hidden_layers', l, cfg.n_layer),
+                                    ('num_attention_heads', num_heads, cfg.n_head)):
+      if expected is not None and expected != actual:
+        raise ValueError(f"Expected {name}={expected}, checkpoint has {actual}")
 
-    for i in range(l):
-      l = our_model.gpt_layers[i]
-      # Remap the Q,K,V weights from a conv1d to 3 linear projections
-      l.self_attention.query.weight.data = gpt_model.state_dict()[f'h.{i}.attn.c_attn.weight'][:, :d].T
-      l.self_attention.query.bias.data = gpt_model.state_dict()[f'h.{i}.attn.c_attn.bias'][:d]
-      l.self_attention.key.weight.data = gpt_model.state_dict()[f'h.{i}.attn.c_attn.weight'][:, d:d*2].T
-      l.self_attention.key.bias.data = gpt_model.state_dict()[f'h.{i}.attn.c_attn.bias'][d:d*2]
-      l.self_attention.value.weight.data = gpt_model.state_dict()[f'h.{i}.attn.c_attn.weight'][:, d*2:].T
-      l.self_attention.value.bias.data = gpt_model.state_dict()[f'h.{i}.attn.c_attn.bias'][d*2:]
+    config = GPT2Config(
+      vocab_size=cfg.vocab_size, max_position_embeddings=cfg.n_positions,
+      hidden_size=cfg.n_embd, num_hidden_layers=cfg.n_layer, num_attention_heads=cfg.n_head,
+      intermediate_size=cfg.n_inner or 4 * cfg.n_embd, layer_norm_eps=cfg.layer_norm_epsilon,
+      hidden_dropout_prob=cfg.resid_pdrop, attention_probs_dropout_prob=cfg.attn_pdrop,
+      initializer_range=cfg.initializer_range, pad_token_id=cfg.pad_token_id,
+    )
+    target = cls(config)
+    target.embed_dropout.p = cfg.embd_pdrop
+    target.word_embedding.load_state_dict(source.wte.state_dict())
+    target.pos_embedding.load_state_dict(source.wpe.state_dict())
+    target.final_layer_norm.load_state_dict(source.ln_f.state_dict())
 
-      # Remap final dense layer in MHA.
-      l.attention_dense.weight.data = gpt_model.state_dict()[f'h.{i}.attn.c_proj.weight'].T
-      l.attention_dense.bias.data = gpt_model.state_dict()[f'h.{i}.attn.c_proj.bias']
+    for layer, block in zip(target.gpt_layers, source.h):
+      layer.attention_layer_norm.load_state_dict(block.ln_1.state_dict())
+      layer.out_layer_norm.load_state_dict(block.ln_2.state_dict())
 
-      # Remap attention layer norm.
-      l.attention_layer_norm.weight.data = gpt_model.state_dict()[f'h.{i}.ln_1.weight']
-      l.attention_layer_norm.bias.data = gpt_model.state_dict()[f'h.{i}.ln_1.bias']
+      # GPT-2 Conv1D stores [in, out], nn.Linear stores [out, in].
+      attn = layer.self_attention
+      qkv = block.attn.c_attn
+      for linear, weight, bias in zip((attn.query, attn.key, attn.value),
+                                      qkv.weight.chunk(3, dim=1), qkv.bias.chunk(3)):
+        linear.load_state_dict({'weight': weight.T, 'bias': bias})
+      for linear, conv in ((layer.attention_dense, block.attn.c_proj),
+                           (layer.interm_dense, block.mlp.c_fc),
+                           (layer.out_dense, block.mlp.c_proj)):
+        linear.load_state_dict({'weight': conv.weight.T, 'bias': conv.bias})
 
-      # Remap post-attention MLP layers.
-      l.interm_dense.weight.data = gpt_model.state_dict()[f'h.{i}.mlp.c_fc.weight'].T
-      l.interm_dense.bias.data = gpt_model.state_dict()[f'h.{i}.mlp.c_fc.bias']
-      l.out_dense.weight.data = gpt_model.state_dict()[f'h.{i}.mlp.c_proj.weight'].T
-      l.out_dense.bias.data = gpt_model.state_dict()[f'h.{i}.mlp.c_proj.bias']
-
-      # Remap second layer norm weights.
-      l.out_layer_norm.weight.data = gpt_model.state_dict()[f'h.{i}.ln_2.weight']
-      l.out_layer_norm.bias.data = gpt_model.state_dict()[f'h.{i}.ln_2.bias']
-
-    # Remap the final layer norm values.
-    our_model.final_layer_norm.weight.data = gpt_model.state_dict()['ln_f.weight']
-    our_model.final_layer_norm.bias.data = gpt_model.state_dict()['ln_f.bias']
-
-    return our_model
+    return target.eval()

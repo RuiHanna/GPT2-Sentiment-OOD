@@ -5,3 +5,13 @@
 *.pkl
 .idea/
 out/
+.venv/
+__pycache__/
+pretrained/
+outputs/
+checkpoints/
+data/
+*.bin
+*.safetensors
+*.pth
+*.ckpt

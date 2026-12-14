@@ -1,3 +1,5 @@
+import math
+
 import torch
 
 from einops import rearrange
@@ -8,8 +10,10 @@ class CausalSelfAttention(nn.Module):
   def __init__(self, config):
     super().__init__()
 
+    if config.num_attention_heads <= 0 or config.hidden_size % config.num_attention_heads:
+      raise ValueError("hidden_size must be divisible by a positive num_attention_heads")
     self.num_attention_heads = config.num_attention_heads
-    self.attention_head_size = int(config.hidden_size / config.num_attention_heads)
+    self.attention_head_size = config.hidden_size // config.num_attention_heads
     self.all_head_size = self.num_attention_heads * self.attention_head_size
 
     # Initialize the linear transformation layers for key, value, query.
@@ -32,10 +36,20 @@ class CausalSelfAttention(nn.Module):
     return proj
 
   def attention(self, key, query, value, attention_mask):
+    scores = torch.matmul(query, key.transpose(-2, -1)) / math.sqrt(self.attention_head_size)
 
-    ### YOUR CODE HERE
-    raise NotImplementedError
+    # The extended padding mask is zero for real tokens and negative for padding.
+    seq_len = query.size(-2)
+    blocked = torch.ones(seq_len, seq_len, dtype=torch.bool, device=query.device).triu(1)
+    if attention_mask is not None:
+      blocked = blocked | (attention_mask < 0)
+    scores = scores.masked_fill(blocked, torch.finfo(scores.dtype).min)
 
+    weights = torch.softmax(scores, dim=-1).to(value.dtype)
+    # A left-padded query may have no visible keys. Give it zero attention.
+    weights = weights.masked_fill(blocked, 0.0)
+    context = torch.matmul(self.dropout(weights), value)
+    return rearrange(context, 'b h t d -> b t (h d)')
 
   def forward(self, hidden_states, attention_mask):
     """
@@ -49,7 +63,7 @@ class CausalSelfAttention(nn.Module):
     key_layer = self.transform(hidden_states, self.key)
     value_layer = self.transform(hidden_states, self.value)
     query_layer = self.transform(hidden_states, self.query)
-    
+
     # Calculate the multi-head attention.
     attn_value = self.attention(key_layer, query_layer, value_layer, attention_mask)
     return attn_value

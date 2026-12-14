@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 
-'''
-Trains and evaluates GPT2SentimentClassifier on SST and CFIMDB
-'''
+"""SST-5 sentiment classification with the course GPT-2 implementation."""
 
-import random, numpy as np, argparse
-from types import SimpleNamespace
+import argparse
 import csv
+import random
+from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 from transformers import GPT2Tokenizer
 from sklearn.metrics import f1_score, accuracy_score
 
+from config import load_experiment
 from models.gpt2 import GPT2Model
 from optimizer import AdamW
 from tqdm import tqdm
@@ -22,7 +23,7 @@ TQDM_DISABLE = False
 
 
 # Fix the random seed.
-def seed_everything(seed=11711):
+def seed_everything(seed):
   random.seed(seed)
   np.random.seed(seed)
   torch.manual_seed(seed)
@@ -33,47 +34,41 @@ def seed_everything(seed=11711):
 
 
 class GPT2SentimentClassifier(torch.nn.Module):
-  '''
-  This module performs sentiment classification using GPT2 in a cloze-style (fill-in-the-blank) task.
-
-  In the SST dataset, there are 5 sentiment categories (from 0 - "negative" to 4 - "positive").
-  Thus, your forward() should return one logit for each of the 5 classes.
-  '''
+  """Predict sentiment from the last non-padding token of our GPT-2 decoder."""
 
   def __init__(self, config):
-    super(GPT2SentimentClassifier, self).__init__()
+    super().__init__()
     self.num_labels = config.num_labels
-    self.gpt = GPT2Model.from_pretrained()
+    self.gpt = GPT2Model.from_pretrained(model=config.pretrained, local_files_only=True)
+    if config.max_length > self.gpt.config.max_position_embeddings:
+      raise ValueError("max_length exceeds the GPT-2 position embedding table")
+    self.frozen = config.fine_tune_mode == 'last-linear-layer'
+    self.gpt.requires_grad_(not self.frozen)
+    self.gpt.config.gradient_checkpointing = config.gradient_checkpointing
+    self.dropout = torch.nn.Dropout(config.dropout)
+    self.classifier = torch.nn.Linear(self.gpt.config.hidden_size, self.num_labels)
+    self.train()
 
-    # Pretrain mode does not require updating GPT paramters.
-    assert config.fine_tune_mode in ["last-linear-layer", "full-model"]
-    for param in self.gpt.parameters():
-      if config.fine_tune_mode == 'last-linear-layer':
-        param.requires_grad = False
-      elif config.fine_tune_mode == 'full-model':
-        param.requires_grad = True
+  def train(self, mode=True):
+    super().train(mode)
+    if self.frozen:
+      self.gpt.eval()
+    return self
 
-    ### TODO: Create any instance variables you need to classify the sentiment of BERT embeddings.
-    ### YOUR CODE HERE
-    raise NotImplementedError
-
-
-  def forward(self, input_ids, attention_mask):
-    '''Takes a batch of sentences and returns logits for sentiment classes'''
-
-    ### TODO: The final GPT contextualized embedding is the hidden state of the last token.
-    ###       HINT: You should consider what is an appropriate return value given that
-    ###       the training loop currently uses F.cross_entropy as the loss function.
-    ### YOUR CODE HERE
-    raise NotImplementedError
-
+  def forward(self, input_ids, attention_mask, return_features=False):
+    """Return raw logits for CE, optionally alongside the token features for OOD."""
+    features = self.gpt(input_ids, attention_mask)
+    logits = self.classifier(self.dropout(features['last_token']))
+    if return_features:
+      return {'logits': logits, **features}
+    return logits
 
 
 class SentimentDataset(Dataset):
   def __init__(self, dataset, args):
     self.dataset = dataset
     self.p = args
-    self.tokenizer = GPT2Tokenizer.from_pretrained('gpt2')
+    self.tokenizer = GPT2Tokenizer.from_pretrained(args.pretrained, local_files_only=True)
     self.tokenizer.pad_token = self.tokenizer.eos_token
 
   def __len__(self):
@@ -82,14 +77,17 @@ class SentimentDataset(Dataset):
   def __getitem__(self, idx):
     return self.dataset[idx]
 
+  def tokenize(self, sents):
+    encoding = self.tokenizer(sents, return_tensors='pt', padding=True,
+                              truncation=True, max_length=self.p.max_length)
+    return encoding['input_ids'], encoding['attention_mask']
+
   def pad_data(self, data):
     sents = [x[0] for x in data]
     labels = [x[1] for x in data]
     sent_ids = [x[2] for x in data]
 
-    encoding = self.tokenizer(sents, return_tensors='pt', padding=True, truncation=True)
-    token_ids = torch.LongTensor(encoding['input_ids'])
-    attention_mask = torch.LongTensor(encoding['attention_mask'])
+    token_ids, attention_mask = self.tokenize(sents)
     labels = torch.LongTensor(labels)
 
     return token_ids, attention_mask, labels, sents, sent_ids
@@ -108,26 +106,12 @@ class SentimentDataset(Dataset):
     return batched_data
 
 
-class SentimentTestDataset(Dataset):
-  def __init__(self, dataset, args):
-    self.dataset = dataset
-    self.p = args
-    self.tokenizer = GPT2Tokenizer.from_pretrained('gpt2')
-    self.tokenizer.pad_token = self.tokenizer.eos_token
-
-  def __len__(self):
-    return len(self.dataset)
-
-  def __getitem__(self, idx):
-    return self.dataset[idx]
-
+class SentimentTestDataset(SentimentDataset):
   def pad_data(self, data):
     sents = [x[0] for x in data]
     sent_ids = [x[1] for x in data]
 
-    encoding = self.tokenizer(sents, return_tensors='pt', padding=True, truncation=True)
-    token_ids = torch.LongTensor(encoding['input_ids'])
-    attention_mask = torch.LongTensor(encoding['attention_mask'])
+    token_ids, attention_mask = self.tokenize(sents)
 
     return token_ids, attention_mask, sents, sent_ids
 
@@ -149,16 +133,16 @@ def load_data(filename, flag='train'):
   num_labels = {}
   data = []
   if flag == 'test':
-    with open(filename, 'r') as fp:
+    with open(filename, encoding='utf-8', newline='') as fp:
       for record in csv.DictReader(fp, delimiter='\t'):
         sent = record['sentence'].lower().strip()
-        sent_id = record['id'].lower().strip()
+        sent_id = record['id'].strip()
         data.append((sent, sent_id))
   else:
-    with open(filename, 'r') as fp:
+    with open(filename, encoding='utf-8', newline='') as fp:
       for record in csv.DictReader(fp, delimiter='\t'):
         sent = record['sentence'].lower().strip()
-        sent_id = record['id'].lower().strip()
+        sent_id = record['id'].strip()
         label = int(record['sentiment'].strip())
         if label not in num_labels:
           num_labels[label] = len(num_labels)
@@ -172,8 +156,10 @@ def load_data(filename, flag='train'):
 
 
 # Evaluate the model on dev examples.
+@torch.no_grad()
 def model_eval(dataloader, model, device):
   model.eval()  # Switch to eval model, will turn off randomness like dropout.
+  total_loss = 0.0
   y_true = []
   y_pred = []
   sents = []
@@ -186,11 +172,12 @@ def model_eval(dataloader, model, device):
     b_mask = b_mask.to(device)
 
     logits = model(b_ids, b_mask)
+    total_loss += F.cross_entropy(logits, b_labels.to(device), reduction='sum').item()
     logits = logits.detach().cpu().numpy()
     preds = np.argmax(logits, axis=1).flatten()
 
     b_labels = b_labels.flatten()
-    y_true.extend(b_labels)
+    y_true.extend(b_labels.tolist())
     y_pred.extend(preds)
     sents.extend(b_sents)
     sent_ids.extend(b_sent_ids)
@@ -198,10 +185,11 @@ def model_eval(dataloader, model, device):
   f1 = f1_score(y_true, y_pred, average='macro')
   acc = accuracy_score(y_true, y_pred)
 
-  return acc, f1, y_pred, y_true, sents, sent_ids
+  return acc, f1, y_pred, y_true, sents, sent_ids, total_loss / len(y_true)
 
 
 # Evaluate the model on test examples.
+@torch.no_grad()
 def model_test_eval(dataloader, model, device):
   model.eval()  # Switch to eval model, will turn off randomness like dropout.
   y_pred = []
@@ -225,184 +213,111 @@ def model_test_eval(dataloader, model, device):
   return y_pred, sents, sent_ids
 
 
-def save_model(model, optimizer, args, config, filepath):
-  save_info = {
-    'model': model.state_dict(),
-    'optim': optimizer.state_dict(),
-    'args': args,
-    'model_config': config,
-    'system_rng': random.getstate(),
-    'numpy_rng': np.random.get_state(),
-    'torch_rng': torch.random.get_rng_state(),
-  }
+def get_device(args):
+  if args.device == 'auto':
+    return torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+  return torch.device(args.device)
 
-  torch.save(save_info, filepath)
-  print(f"save the model to {filepath}")
+
+def make_loader(data, args, *, shuffle=False, labeled=True):
+  dataset = (SentimentDataset if labeled else SentimentTestDataset)(data, args)
+  return DataLoader(dataset, shuffle=shuffle, batch_size=args.batch_size, collate_fn=dataset.collate_fn)
+
+
+def save_model(model, optimizer, args):
+  filepath = Path(args.output) / args.checkpoint
+  filepath.parent.mkdir(parents=True, exist_ok=True)
+  torch.save({'model': model.state_dict(), 'optim': optimizer.state_dict(),
+              'args': vars(args)}, filepath)
+  print(f"Saved model to {filepath}")
 
 
 def train(args):
-  device = torch.device('cuda') if args.use_gpu else torch.device('cpu')
-  # Create the data and its corresponding datasets and dataloader.
+  device = get_device(args)
   train_data, num_labels = load_data(args.train, 'train')
-  dev_data = load_data(args.dev, 'valid')
+  if num_labels != args.num_labels:
+    raise ValueError(f"Expected {args.num_labels} sentiment labels, got {num_labels}")
+  train_dataloader = make_loader(train_data, args, shuffle=True)
+  dev_dataloader = make_loader(load_data(args.dev, 'valid'), args)
 
-  train_dataset = SentimentDataset(train_data, args)
-  dev_dataset = SentimentDataset(dev_data, args)
+  model = GPT2SentimentClassifier(args).to(device)
+  optimizer = AdamW((p for p in model.parameters() if p.requires_grad),
+                    lr=args.learning_rate, weight_decay=args.weight_decay)
+  use_amp = args.fp16 and device.type == 'cuda'
+  scaler = torch.amp.GradScaler('cuda', enabled=use_amp)
+  accumulation = args.gradient_accumulation_steps
+  best_dev_acc = -1.0
 
-  train_dataloader = DataLoader(train_dataset, shuffle=True, batch_size=args.batch_size,
-                                collate_fn=train_dataset.collate_fn)
-  dev_dataloader = DataLoader(dev_dataset, shuffle=False, batch_size=args.batch_size,
-                              collate_fn=dev_dataset.collate_fn)
-
-  # Init model.
-  config = {'hidden_dropout_prob': args.hidden_dropout_prob,
-            'num_labels': num_labels,
-            'hidden_size': 768,
-            'data_dir': '.',
-            'fine_tune_mode': args.fine_tune_mode}
-
-  config = SimpleNamespace(**config)
-
-  model = GPT2SentimentClassifier(config)
-  model = model.to(device)
-
-  lr = args.lr
-  optimizer = AdamW(model.parameters(), lr=lr)
-  best_dev_acc = 0
-
-  # Run for the specified number of epochs.
   for epoch in range(args.epochs):
     model.train()
-    train_loss = 0
-    num_batches = 0
-    for batch in tqdm(train_dataloader, desc=f'train-{epoch}', disable=TQDM_DISABLE):
-      b_ids, b_mask, b_labels = (batch['token_ids'],
-                                 batch['attention_mask'], batch['labels'])
+    optimizer.zero_grad(set_to_none=True)
+    batches = tqdm(train_dataloader, desc=f'train-{epoch}', disable=TQDM_DISABLE)
+    for step, batch in enumerate(batches):
+      ids = batch['token_ids'].to(device)
+      mask = batch['attention_mask'].to(device)
+      labels = batch['labels'].to(device)
 
-      b_ids = b_ids.to(device)
-      b_mask = b_mask.to(device)
-      b_labels = b_labels.to(device)
+      # Normalize by the actual number of examples in this update, including the final partial group.
+      if step % accumulation == 0:
+        group_size = min(args.batch_size * accumulation, len(train_data) - step * args.batch_size)
+      with torch.autocast(device_type=device.type, enabled=use_amp):
+        logits = model(ids, mask)
+        loss = F.cross_entropy(logits, labels, reduction='sum') / group_size
+      scaler.scale(loss).backward()
+      if (step + 1) % accumulation == 0 or step + 1 == len(train_dataloader):
+        scaler.step(optimizer)
+        scaler.update()
+        optimizer.zero_grad(set_to_none=True)
 
-      optimizer.zero_grad()
-      logits = model(b_ids, b_mask)
-      loss = F.cross_entropy(logits, b_labels.view(-1), reduction='sum') / args.batch_size
-
-      loss.backward()
-      optimizer.step()
-
-      train_loss += loss.item()
-      num_batches += 1
-
-    train_loss = train_loss / (num_batches)
-
-    train_acc, train_f1, *_ = model_eval(train_dataloader, model, device)
-    dev_acc, dev_f1, *_ = model_eval(dev_dataloader, model, device)
-
+    train_acc, train_f1, *_, train_loss = model_eval(train_dataloader, model, device)
+    dev_acc, dev_f1, *_, dev_loss = model_eval(dev_dataloader, model, device)
     if dev_acc > best_dev_acc:
       best_dev_acc = dev_acc
-      save_model(model, optimizer, args, config, args.filepath)
+      save_model(model, optimizer, args)
+    print(f"Epoch {epoch + 1} | train loss {train_loss:.4f} accuracy {train_acc:.4f} macro-F1 {train_f1:.4f}"
+          f" | dev loss {dev_loss:.4f} accuracy {dev_acc:.4f} macro-F1 {dev_f1:.4f}")
 
-    print(f"Epoch {epoch}: train loss :: {train_loss :.3f}, train acc :: {train_acc :.3f}, dev acc :: {dev_acc :.3f}")
 
-
+@torch.no_grad()
 def test(args):
-  with torch.no_grad():
-    device = torch.device('cuda') if args.use_gpu else torch.device('cpu')
-    saved = torch.load(args.filepath)
-    config = saved['model_config']
-    model = GPT2SentimentClassifier(config)
-    model.load_state_dict(saved['model'])
-    model = model.to(device)
-    print(f"load model from {args.filepath}")
+  """Only run predictions when explicitly requested, using the best local checkpoint."""
+  device = get_device(args)
+  output_dir = Path(args.output)
+  saved = torch.load(output_dir / args.checkpoint, map_location='cpu', weights_only=True)
+  if args.max_length != saved['args']['max_length']:
+    raise ValueError("Use the same max_length for prediction as for training")
+  model = GPT2SentimentClassifier(args)
+  model.load_state_dict(saved['model'])
+  del saved
+  model.to(device)
 
-    dev_data = load_data(args.dev, 'valid')
-    dev_dataset = SentimentDataset(dev_data, args)
-    dev_dataloader = DataLoader(dev_dataset, shuffle=False, batch_size=args.batch_size,
-                                collate_fn=dev_dataset.collate_fn)
-
-    test_data = load_data(args.test, 'test')
-    test_dataset = SentimentTestDataset(test_data, args)
-    test_dataloader = DataLoader(test_dataset, shuffle=False, batch_size=args.batch_size,
-                                 collate_fn=test_dataset.collate_fn)
-
-    dev_acc, dev_f1, dev_pred, dev_true, dev_sents, dev_sent_ids = model_eval(dev_dataloader, model, device)
-    print('DONE DEV')
-
-    test_pred, test_sents, test_sent_ids = model_test_eval(test_dataloader, model, device)
-    print('DONE Test')
-
-    with open(args.dev_out, "w+") as f:
-      print(f"dev acc :: {dev_acc :.3f}")
-      f.write(f"id \t Predicted_Sentiment \n")
-      for p, s in zip(dev_sent_ids, dev_pred):
-        f.write(f"{p}, {s} \n")
-
-    with open(args.test_out, "w+") as f:
-      f.write(f"id \t Predicted_Sentiment \n")
-      for p, s in zip(test_sent_ids, test_pred):
-        f.write(f"{p}, {s} \n")
+  dev_loader = make_loader(load_data(args.dev, 'valid'), args)
+  dev_acc, dev_f1, dev_pred, _, _, dev_ids, dev_loss = model_eval(dev_loader, model, device)
+  print(f"Dev loss {dev_loss:.4f} accuracy {dev_acc:.4f} macro-F1 {dev_f1:.4f}")
+  test_loader = make_loader(load_data(args.test, 'test'), args, labeled=False)
+  test_pred, _, test_ids = model_test_eval(test_loader, model, device)
+  for filename, sent_ids, predictions in ((args.dev_out, dev_ids, dev_pred),
+                                          (args.test_out, test_ids, test_pred)):
+    with (output_dir / filename).open('w', encoding='utf-8', newline='') as stream:
+      writer = csv.writer(stream, delimiter='\t')
+      writer.writerow(['id', 'Predicted_Sentiment'])
+      writer.writerows(zip(sent_ids, predictions))
 
 
 def get_args():
   parser = argparse.ArgumentParser()
-  parser.add_argument("--seed", type=int, default=11711)
-  parser.add_argument("--epochs", type=int, default=10)
-  parser.add_argument("--fine-tune-mode", type=str,
-                      help='last-linear-layer: the GPT parameters are frozen and the task specific head parameters are updated; full-model: GPT parameters are updated as well',
-                      choices=('last-linear-layer', 'full-model'), default="last-linear-layer")
-  parser.add_argument("--use_gpu", action='store_true')
-
-  parser.add_argument("--batch_size", help='sst: 64, cfimdb: 8 can fit a 12GB GPU', type=int, default=8)
-  parser.add_argument("--hidden_dropout_prob", type=float, default=0.3)
-  parser.add_argument("--lr", type=float, help="learning rate, default lr for 'pretrain': 1e-3, 'finetune': 1e-5",
-                      default=1e-3)
-
-  args = parser.parse_args()
+  parser.add_argument('--config', help='Path to the experiment YAML')
+  parser.add_argument('--predict', action='store_true', help='Predict using the saved checkpoint')
+  cli = parser.parse_args()
+  args = load_experiment(cli.config)
+  args.predict = cli.predict
   return args
 
 
 if __name__ == "__main__":
   args = get_args()
   seed_everything(args.seed)
-
-  print('Training Sentiment Classifier on SST...')
-  config = SimpleNamespace(
-    filepath='sst-classifier.pt',
-    lr=args.lr,
-    use_gpu=args.use_gpu,
-    epochs=args.epochs,
-    batch_size=args.batch_size,
-    hidden_dropout_prob=args.hidden_dropout_prob,
-    train='data/ids-sst-train.csv',
-    dev='data/ids-sst-dev.csv',
-    test='data/ids-sst-test-student.csv',
-    fine_tune_mode=args.fine_tune_mode,
-    dev_out='predictions/' + args.fine_tune_mode + '-sst-dev-out.csv',
-    test_out='predictions/' + args.fine_tune_mode + '-sst-test-out.csv'
-  )
-
-  train(config)
-
-  print('Evaluating on SST...')
-  test(config)
-
-  print('Training Sentiment Classifier on cfimdb...')
-  config = SimpleNamespace(
-    filepath='cfimdb-classifier.pt',
-    lr=args.lr,
-    use_gpu=args.use_gpu,
-    epochs=args.epochs,
-    batch_size=8,
-    hidden_dropout_prob=args.hidden_dropout_prob,
-    train='data/ids-cfimdb-train.csv',
-    dev='data/ids-cfimdb-dev.csv',
-    test='data/ids-cfimdb-test-student.csv',
-    fine_tune_mode=args.fine_tune_mode,
-    dev_out='predictions/' + args.fine_tune_mode + '-cfimdb-dev-out.csv',
-    test_out='predictions/' + args.fine_tune_mode + '-cfimdb-test-out.csv'
-  )
-
-  train(config)
-
-  print('Evaluating on cfimdb...')
-  test(config)
+  if args.predict:
+    test(args)
+  else:
+    train(args)

@@ -1,0 +1,32 @@
+# Run from the repository root. The GPT-2 dimensions come from the local checkpoint.
+paths:
+  train: data/ids-sst-train.csv
+  dev: data/ids-sst-dev.csv
+  test: data/ids-sst-test-student.csv
+  pretrained: pretrained/gpt2
+  output: outputs/sst
+  checkpoint: best.pt
+  dev_out: dev-predictions.csv
+  test_out: test-predictions.csv
+
+model:
+  num_labels: 5
+  fine_tune_mode: full-model
+  max_length: 128
+  dropout: 0.3
+  pooling: last_token
+  classifier: linear
+  loss: ce
+  use_rdrop: false
+  rdrop_alpha: 1.0
+
+training:
+  device: auto
+  seed: 11711
+  epochs: 5
+  batch_size: 1
+  gradient_accumulation_steps: 8
+  learning_rate: 0.00002
+  weight_decay: 0.01
+  fp16: true
+  gradient_checkpointing: true

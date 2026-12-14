@@ -1,21 +1,22 @@
 import torch
-
-from models.gpt2 import GPT2Model
-
 from transformers import GPT2Model as OpenAIGPT2Model
+
+from config import load_experiment
+from models.gpt2 import GPT2Model
 from utils import model_size_to_params
 
 
-
-
-def test_gpt2(model_size='gpt2'):
+@torch.no_grad()
+def test_gpt2(model_size='gpt2', pretrained_path=None):
   sent_ids = torch.tensor([[101, 7592, 2088, 102, 0, 0, 0, 0],
                            [101, 7592, 15756, 2897, 2005, 17953, 2361, 102]])
   att_mask = torch.tensor([[1, 1, 1, 1, 0, 0, 0, 0], [1, 1, 1, 1, 1, 1, 1, 1]])
 
   # Load both the OpenAI and your own model.
-  openai_model = OpenAIGPT2Model.from_pretrained(model_size)
-  gpt = GPT2Model.from_pretrained(model=model_size, **model_size_to_params(model_size))
+  source = pretrained_path or model_size
+  local = pretrained_path is not None
+  openai_model = OpenAIGPT2Model.from_pretrained(source, local_files_only=local)
+  gpt = GPT2Model.from_pretrained(model=source, local_files_only=local, **model_size_to_params(model_size))
 
   outputs = gpt(sent_ids, att_mask)
   openai_outputs = openai_model(input_ids=sent_ids, attention_mask=att_mask, output_hidden_states=True).hidden_states[-1]
@@ -29,4 +30,4 @@ def test_gpt2(model_size='gpt2'):
   print("Your GPT2 implementation is correct!")
 
 if __name__ == '__main__':
-  test_gpt2('gpt2')
+  test_gpt2('gpt2', pretrained_path=load_experiment().pretrained)

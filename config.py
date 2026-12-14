@@ -5,9 +5,28 @@ and architecture details of our GPT-2 model.
 '''
 
 from typing import Union, Tuple, Dict, Any
+from pathlib import Path
+from types import SimpleNamespace
 import os
 import json
+import yaml
 from utils import CONFIG_NAME, hf_bucket_url, cached_path, is_remote_url
+
+
+def load_experiment(path=None):
+  """Read the SST experiment settings into the starter code's argument namespace."""
+  if path is None:
+    path = Path(__file__).parent / 'configs' / 'experiment.yaml'
+  with open(path, encoding='utf-8') as stream:
+    settings = yaml.safe_load(stream)
+  args = SimpleNamespace(**settings['paths'], **settings['model'], **settings['training'])
+  if (args.pooling, args.classifier, args.loss) != ('last_token', 'linear', 'ce') or args.use_rdrop:
+    raise ValueError("Stage 1 supports last_token pooling, linear classification and CE without R-Drop")
+  if args.fine_tune_mode not in ('last-linear-layer', 'full-model'):
+    raise ValueError(f"Unknown fine_tune_mode: {args.fine_tune_mode}")
+  if min(args.batch_size, args.gradient_accumulation_steps, args.epochs, args.max_length) < 1:
+    raise ValueError("Batch size, accumulation steps, epochs and max_length must be positive")
+  return args
 
 
 class PretrainedConfig(object):

@@ -1,4 +1,73 @@
-# CS 224N Default Final Project: Build GPT-2
+# GPT-2 电影评论五级情感分类
+
+第一阶段基于 CS224N 起始代码实现 GPT-2 Small、AdamW 和 SST-5 线性分类头。
+分类模型取最后一个有效词元的隐藏状态，经过 Dropout 和线性层得到五类 logits。
+训练使用交叉熵。Attention Pooling、MLP、CORAL、R-Drop 和 AP-OOD 留到后续阶段。
+
+## 环境和文件
+
+在仓库根目录执行以下命令。环境使用 Python 3.11 和 PyTorch 2.7.1。
+
+```bash
+conda env create -f env.yml
+conda activate cs224n_dfp
+python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+```
+
+训练设备默认自动选择 CUDA 或 CPU。使用 CUDA 时需安装与显卡匹配的 PyTorch 构建。
+训练、验证、预测和本地权重路径都在 [configs/experiment.yaml](configs/experiment.yaml) 中设置。
+
+```text
+data/
+  ids-sst-train.csv
+  ids-sst-dev.csv
+  ids-sst-test-student.csv
+pretrained/gpt2/
+  config.json
+  model.safetensors
+  vocab.json
+  merges.txt
+  tokenizer_config.json
+```
+
+SST 文件沿用课程的 UTF-8 TSV 格式。训练集和验证集需要 `id`、`sentence` 和 `sentiment` 列，
+标签从 0 到 4。预测文件只需 `id` 和 `sentence`。仓库自带的学生测试集与项目的最终混合测试集分开使用。
+
+将单独获得的 [GPT-2 Small](https://huggingface.co/openai-community/gpt2) 原始权重和分词文件放在上面的本地目录。
+同格式的 `pytorch_model.bin` 也可使用。程序从权重配置读取模型尺寸，把合并的 Q、K、V
+拆开并转置各投影矩阵。前向计算由本仓库的 GPT-2 完成。预训练文件和训练输出应留在本地。
+
+## 第一阶段检查
+
+```bash
+python optimizer_test.py
+python -m unittest discover -s tests -v
+python sanity_check.py
+```
+
+前两项无需下载权重。单元测试使用随机初始化的小模型和合成文本，检查因果遮罩、填充、
+参数映射、反向传播、冻结主干、梯度累积和预测。最后一项使用本地 GPT-2 Small，
+将有效词元的隐藏状态与 Transformers 的参考实现比较。
+
+## SST-5 训练与预测
+
+通过检查后，用同一个入口分别执行训练和预测。训练仅使用训练集和验证集，
+每轮输出 Loss、Accuracy 和 Macro-F1，按验证集 Accuracy 保存最佳模型到 `outputs/sst/best.pt`。
+
+```bash
+python classifier.py --config configs/experiment.yaml
+python classifier.py --config configs/experiment.yaml --predict
+```
+
+在 YAML 中将 `fine_tune_mode` 设为 `full-model` 可微调整个模型，设为 `last-linear-layer` 可冻结主干。
+FP16 只在 CUDA 上启用。预测命令使用已保存的最佳模型，输出验证集和测试集的制表符分隔文件。
+当前模型只输出 0–4，不做分布外拒识。
+
+调用 `model(input_ids, attention_mask, return_features=True)` 可同时获得 `logits`、
+`last_hidden_state`（批量大小 × 序列长度 × 隐藏维度）和 `last_token`。
+后续 OOD 模块可直接使用完整特征和原始 `attention_mask`。
+
+## Original CS 224N Default Final Project: Build GPT-2
 
 This is the default final project for the Stanford CS 224N class. Please refer to the project handout on the course
 website for detailed instructions and an overview of the codebase.

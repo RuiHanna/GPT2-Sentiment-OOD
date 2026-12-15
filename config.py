@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import os
 import json
+import math
 import yaml
 from utils import CONFIG_NAME, hf_bucket_url, cached_path, is_remote_url
 
@@ -28,8 +29,13 @@ def load_experiment(path=None):
     width = getattr(args, 'mlp_hidden_size', None)
     if type(width) is not int or width < 1:
       raise ValueError("model.mlp_hidden_size must be a positive integer for the MLP head")
-  if args.loss not in ('ce', 'coral') or args.use_rdrop:
-    raise ValueError("This experiment supports CE or CORAL without R-Drop")
+  if args.loss not in ('ce', 'coral'):
+    raise ValueError(f"Unknown loss: {args.loss}")
+  if type(args.use_rdrop) is not bool:
+    raise ValueError("model.use_rdrop must be a boolean")
+  if (type(args.rdrop_alpha) not in (int, float) or not math.isfinite(args.rdrop_alpha)
+      or args.rdrop_alpha < 0):
+    raise ValueError("model.rdrop_alpha must be a finite nonnegative number")
   if args.fine_tune_mode not in ('last-linear-layer', 'full-model'):
     raise ValueError(f"Unknown fine_tune_mode: {args.fine_tune_mode}")
   if min(args.batch_size, args.eval_batch_size, args.gradient_accumulation_steps, args.epochs, args.max_length) < 1:

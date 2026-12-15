@@ -23,6 +23,7 @@ from config import load_experiment
 from models.gpt2 import GPT2Model
 from modules.attention_pooling import AttentionPooling
 from modules.coral import CoralHead, coral_decode, coral_loss
+from modules.rdrop import symmetric_kl
 from optimizer import AdamW
 from tqdm import tqdm
 
@@ -270,6 +271,19 @@ def save_model(model, optimizer, args, metrics):
   temporary.replace(filepath)
 
 
+def training_loss(model, ids, mask, labels, args):
+  """Return batch sums. The caller normalizes by the actual accumulation group size."""
+  first = model(ids, mask)
+  task = model.compute_loss(first, labels, reduction='sum')
+  if not args.use_rdrop:
+    return task, task, None
+
+  second = model(ids, mask)
+  task = 0.5 * (task + model.compute_loss(second, labels, reduction='sum'))
+  kl = symmetric_kl(first, second, model.loss_type).sum()
+  return task + args.rdrop_alpha * kl, task, kl
+
+
 def train(args):
   output = Path(args.output)
   output.mkdir(parents=True, exist_ok=True)
@@ -318,6 +332,8 @@ def _train(args, log, metrics_file):
     start = time.monotonic()
     log(f"Epoch {epoch + 1}/{args.epochs} started")
     model.train()
+    if args.use_rdrop:
+      component_sums = torch.zeros(2, device=device, dtype=torch.float64)
     optimizer.zero_grad(set_to_none=True)
     batches = tqdm(train_dataloader, desc=f'train-{epoch}', disable=TQDM_DISABLE)
     for step, batch in enumerate(batches):
@@ -329,8 +345,10 @@ def _train(args, log, metrics_file):
       if step % accumulation == 0:
         group_size = min(args.batch_size * accumulation, len(train_data) - step * args.batch_size)
       with torch.autocast(device_type=device.type, enabled=use_amp):
-        logits = model(ids, mask)
-        loss = model.compute_loss(logits, labels, reduction='sum') / group_size
+        total, task, kl = training_loss(model, ids, mask, labels, args)
+        loss = total / group_size
+      if args.use_rdrop:
+        component_sums += torch.stack((task.detach(), kl.detach()))
       scaler.scale(loss).backward()
       if (step + 1) % accumulation == 0 or step + 1 == len(train_dataloader):
         scaler.step(optimizer)
@@ -351,6 +369,16 @@ def _train(args, log, metrics_file):
                    train_mae=float(mean_absolute_error(train_true, train_pred)),
                    dev_mae=float(mean_absolute_error(dev_true, dev_pred)),
                    optimizer_steps=optimizer.state[next(model.classifier.parameters())]['step'])
+    if args.use_rdrop:
+      # These averages include dropout and evolving weights, unlike train_loss.
+      task_mean, kl_mean = (component_sums / len(train_data)).tolist()
+      objective = task_mean + args.rdrop_alpha * kl_mean
+      if not math.isfinite(objective):
+        raise FloatingPointError("Non-finite R-Drop objective")
+      metrics.update(online_task_loss=task_mean, online_symmetric_kl=kl_mean,
+                     online_objective=objective)
+      log(f"Epoch {epoch + 1} | R-Drop task {task_mean:.6f} symmetric KL {kl_mean:.6f} "
+          f"alpha {args.rdrop_alpha} objective {objective:.6f}")
     if epoch == 0:
       writer = csv.DictWriter(metrics_file, fieldnames=metrics.keys())
       writer.writeheader()

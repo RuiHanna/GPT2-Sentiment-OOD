@@ -24,6 +24,7 @@ class ClassifierTests(unittest.TestCase):
     self.args.classifier = 'linear'
     self.args.pooling = 'attention'
     self.args.loss = 'ce'
+    self.args.use_rdrop = False
     self.args.max_length = 8
     cfg = GPT2Config(vocab_size=3, n_positions=8, n_embd=12, n_head=2, n_layer=1)
     GPT2Model(cfg).save_pretrained(tmp.name, safe_serialization=False)
@@ -150,6 +151,38 @@ class ClassifierTests(unittest.TestCase):
         predictions = list(csv.DictReader(stream, delimiter='\t'))
       self.assertEqual([row['id'] for row in predictions], expected_ids)
       self.assertEqual([int(row['Predicted_Sentiment']) for row in predictions], [4] * len(expected_ids))
+
+  @patch.object(classifier, 'TQDM_DISABLE', True)
+  def test_rdrop_training_and_single_pass_evaluation(self):
+    args = self.args
+    args.classifier, args.mlp_hidden_size, args.loss = 'mlp', 7, 'coral'
+    args.use_rdrop, args.rdrop_alpha, args.dropout = True, 0.75, 0.3
+    args.epochs, args.batch_size, args.eval_batch_size = 1, 2, 5
+    args.gradient_accumulation_steps = 2
+    args.train = args.dev = str(self.directory / 'labeled.tsv')
+    rows = [f"X{i}\t{'ab' * (i+1)}\t{i}\n" for i in range(5)]
+    Path(args.train).write_text("id\tsentence\tsentiment\n" + ''.join(rows), encoding='utf-8')
+    passes = []
+    with torch.random.fork_rng(devices=[]):
+      torch.random.default_generator.manual_seed(args.seed)
+      model = classifier.GPT2SentimentClassifier(args)
+      handle = model.register_forward_hook(
+        lambda m, inputs, logits: passes.append((m.training, logits.detach())))
+      with patch.object(classifier, 'GPT2SentimentClassifier', return_value=model):
+        classifier.train(args)
+      handle.remove()
+
+    # Three paired training batches, then one full batch for each evaluation.
+    self.assertEqual([training for training, _ in passes], [True] * 6 + [False] * 2)
+    torch.testing.assert_close(passes[-2][1], passes[-1][1])
+    metrics = torch.load(self.directory / args.checkpoint, weights_only=True)['metrics']
+    self.assertEqual(metrics['optimizer_steps'], 2)
+    self.assertGreater(metrics['online_symmetric_kl'], 0)
+    self.assertAlmostEqual(metrics['online_objective'],
+                           metrics['online_task_loss'] + args.rdrop_alpha * metrics['online_symmetric_kl'])
+    eval_loss = coral_loss(passes[-1][1], torch.arange(5)).item()
+    for split in ('train', 'dev'):
+      self.assertAlmostEqual(metrics[split + '_loss'], eval_loss, places=5)
 
   def test_existing_run_is_preserved_before_logs_are_opened(self):
     args = self.args

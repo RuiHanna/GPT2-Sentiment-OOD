@@ -1,8 +1,23 @@
-# GPT-2 电影评论五级情感分类
+# GPT-2 电影评论五级情感分类 · SST-5 Baseline
 
 项目基于 CS224N 起始代码实现 GPT-2 Small、AdamW 和 SST-5 线性分类头。
 分类模型取最后一个有效词元的隐藏状态，经过 Dropout 和线性层得到五类 logits。
 训练使用交叉熵。Attention Pooling、MLP、CORAL、R-Drop 和 AP-OOD 留到后续阶段。
+
+## Baseline 实验结果
+
+用本地 GPT-2 Small 权重初始化，训练 5 轮。按验证集 Accuracy 选出**第 2 轮**的模型。
+下表是重新加载该检查点后，在完整训练集和验证集上的复核结果。两组指标来自同一轮，
+测试集未参与训练和选模。
+
+| 数据集 | 样本数 | 正确数 | 平均交叉熵 | Accuracy | Macro-F1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 训练集 | 8,544 | 5,356 | 0.9154 | 62.69% | 0.6111 |
+| 验证集 | 1,101 | 559 | 1.1402 | **50.77%** | **0.4907** |
+
+本次采用 [统一配置](configs/experiment.yaml) 全量微调，随机种子为 11711。
+最大序列长度为 128，分类头 Dropout 为 0.3。AdamW 学习率为 2e-5，权重衰减为 0.01。
+训练每批 8 条，梯度累积 1 步，评估每批 64 条。使用 CUDA 和 FP16，关闭梯度检查点。
 
 ## 环境和文件
 
@@ -37,7 +52,7 @@ SST 文件沿用课程的 UTF-8 TSV 格式。训练集和验证集需要 `id`、
 同格式的 `pytorch_model.bin` 也可使用。程序从权重配置读取模型尺寸，把合并的 Q、K、V
 拆开并转置各投影矩阵。前向计算由本仓库的 GPT-2 完成。预训练文件和训练输出应留在本地。
 
-## 第一阶段检查
+## 实现检查
 
 ```bash
 python optimizer_test.py
@@ -49,23 +64,32 @@ python sanity_check.py
 参数映射、反向传播、冻结主干、梯度累积和预测。最后一项使用本地 GPT-2 Small，
 将有效词元的隐藏状态与 Transformers 的参考实现比较。
 
-## SST-5 训练与预测
+## 训练和预测
 
 通过检查后，用同一个入口分别执行训练和预测。训练仅使用训练集和验证集。
 每轮结束后关闭 Dropout，在同一个模型上重新计算两个完整数据集的每样本平均交叉熵、
 Accuracy 和五类 Macro-F1。验证集 Accuracy 最高的轮次为最佳轮次，并列时保留最早的一轮。
 
+**再次训练前请先检查 `paths.output`。** 这一版训练入口会重写同名日志和指标文件，
+并在保存最佳模型时替换同名检查点。为保留已有结果，请在 YAML 中为新实验指定空目录。
+
+以下命令启动训练并逐轮验证。
+
 ```bash
 python classifier.py --config configs/experiment.yaml
+```
+
+如需预测，请确认 `paths.output` 指向已有的检查点目录，`max_length` 与训练时一致，
+并已准备好 `paths.test` 指定的文件。以下命令加载最佳模型并导出验证集和测试集预测。
+
+```bash
 python classifier.py --config configs/experiment.yaml --predict
 ```
 
 在 YAML 中将 `fine_tune_mode` 设为 `full-model` 可微调整个模型，设为 `last-linear-layer` 可冻结主干。
 每次更新的有效批量为 `batch_size × gradient_accumulation_steps`，评估使用单独的 `eval_batch_size`。
-FP16 只在 CUDA 训练时启用。预测命令使用已保存的最佳模型，输出验证集和测试集的制表符分隔文件。
-当前模型只输出 0–4，不做分布外拒识。
-
-训练输出保存在 `paths.output` 指定的本地目录。再次训练前请更改输出目录以保留之前的实验。
+FP16 只在 CUDA 训练时启用。预测文件采用制表符分隔，情感标签为 0–4。
+所有训练输出均保存在 `paths.output` 指定的本地目录。
 
 | 默认文件 | 内容 |
 | --- | --- |
@@ -73,9 +97,18 @@ FP16 只在 CUDA 训练时启用。预测命令使用已保存的最佳模型，
 | `outputs/sst/train.log` | 训练配置、设备、批次进度、混合精度缩放系数、每轮指标和保存记录 |
 | `outputs/sst/metrics.csv` | 每轮训练集和验证集的三项指标，以及累计完成的优化器更新次数 |
 
-调用 `model(input_ids, attention_mask, return_features=True)` 可同时获得 `logits`、
-`last_hidden_state`（批量大小 × 序列长度 × 隐藏维度）和 `last_token`。
-后续 OOD 模块可直接使用完整特征和原始 `attention_mask`。
+## 逐词元特征接口
+
+默认前向传播返回五类 logits。传入 `return_features=True` 时，一次前向传播还可取出
+GPT-2 最后一层的完整词元表示。后续 OOD 分支可将 `last_hidden_state` 与原始
+`attention_mask` 一起传给自己的池化层，忽略掩码为 0 的填充位置。
+
+```python
+features = model(input_ids, attention_mask, return_features=True)
+logits = features["logits"]                     # [batch, 5]
+tokens = features["last_hidden_state"]          # [batch, length, 768]
+last_token = features["last_token"]             # [batch, 768]
+```
 
 ## Original CS 224N Default Final Project: Build GPT-2
 

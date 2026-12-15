@@ -17,11 +17,12 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 from transformers import GPT2Tokenizer
-from sklearn.metrics import f1_score, accuracy_score
+from sklearn.metrics import f1_score, accuracy_score, mean_absolute_error
 
 from config import load_experiment
 from models.gpt2 import GPT2Model
 from modules.attention_pooling import AttentionPooling
+from modules.coral import CoralHead, coral_decode, coral_loss
 from optimizer import AdamW
 from tqdm import tqdm
 
@@ -45,6 +46,7 @@ class GPT2SentimentClassifier(torch.nn.Module):
   def __init__(self, config):
     super().__init__()
     self.num_labels = config.num_labels
+    self.loss_type = config.loss
     self.gpt = GPT2Model.from_pretrained(model=config.pretrained, local_files_only=True)
     if config.max_length > self.gpt.config.max_position_embeddings:
       raise ValueError("max_length exceeds the GPT-2 position embedding table")
@@ -55,14 +57,18 @@ class GPT2SentimentClassifier(torch.nn.Module):
     # Both heads apply the same single dropout to the pooled representation.
     self.dropout = torch.nn.Dropout(config.dropout)
     self.classifier = torch.nn.Linear(hidden_size, self.num_labels)
-    if config.classifier == 'mlp':
-      # Replace the linear head without changing the RNG state used for batch shuffling.
+    if config.classifier == 'mlp' or self.loss_type == 'coral':
+      # Keep the hidden layer initialization and batch shuffling aligned across heads.
+      output_head = CoralHead if self.loss_type == 'coral' else torch.nn.Linear
       with torch.random.fork_rng(devices=[]):
-        self.classifier = torch.nn.Sequential(
-          torch.nn.Linear(hidden_size, config.mlp_hidden_size),
-          torch.nn.GELU(),
-          torch.nn.Linear(config.mlp_hidden_size, self.num_labels),
-        )
+        if config.classifier == 'mlp':
+          self.classifier = torch.nn.Sequential(
+            torch.nn.Linear(hidden_size, config.mlp_hidden_size),
+            torch.nn.GELU(),
+            output_head(config.mlp_hidden_size, self.num_labels),
+          )
+        else:
+          self.classifier = output_head(hidden_size, self.num_labels)
     self.pooling = AttentionPooling(hidden_size) if config.pooling == 'attention' else None
     self.train()
 
@@ -73,7 +79,7 @@ class GPT2SentimentClassifier(torch.nn.Module):
     return self
 
   def forward(self, input_ids, attention_mask, return_features=False):
-    """Return raw logits for CE, optionally alongside the token features for OOD."""
+    """Return K class or K-1 cumulative logits, optionally with token features."""
     features = self.gpt(input_ids, attention_mask)
     pooled = features['last_token']
     if self.pooling is not None:
@@ -82,6 +88,16 @@ class GPT2SentimentClassifier(torch.nn.Module):
     if return_features:
       return {'logits': logits, **features}
     return logits
+
+  def compute_loss(self, logits, labels, reduction='mean'):
+    if self.loss_type == 'coral':
+      return coral_loss(logits, labels, reduction)
+    return F.cross_entropy(logits, labels, reduction=reduction)
+
+  def decode(self, logits):
+    if self.loss_type == 'coral':
+      return coral_decode(logits)
+    return logits.argmax(dim=-1)
 
 
 class SentimentDataset(Dataset):
@@ -192,9 +208,8 @@ def model_eval(dataloader, model, device):
     b_mask = b_mask.to(device)
 
     logits = model(b_ids, b_mask)
-    total_loss += F.cross_entropy(logits, b_labels.to(device), reduction='sum').item()
-    logits = logits.detach().cpu().numpy()
-    preds = np.argmax(logits, axis=1).flatten()
+    total_loss += model.compute_loss(logits, b_labels.to(device), reduction='sum').item()
+    preds = model.decode(logits).cpu().tolist()
 
     b_labels = b_labels.flatten()
     y_true.extend(b_labels.tolist())
@@ -223,8 +238,7 @@ def model_test_eval(dataloader, model, device):
     b_mask = b_mask.to(device)
 
     logits = model(b_ids, b_mask)
-    logits = logits.detach().cpu().numpy()
-    preds = np.argmax(logits, axis=1).flatten()
+    preds = model.decode(logits).cpu().tolist()
 
     y_pred.extend(preds)
     sents.extend(b_sents)
@@ -240,6 +254,8 @@ def get_device(args):
 
 
 def make_loader(data, args, *, shuffle=False, labeled=True):
+  if labeled and any(not 0 <= label < args.num_labels for _, label, _ in data):
+    raise ValueError(f"Sentiment labels must be between 0 and {args.num_labels - 1}")
   dataset = (SentimentDataset if labeled else SentimentTestDataset)(data, args)
   batch_size = args.batch_size if shuffle else args.eval_batch_size
   return DataLoader(dataset, shuffle=shuffle, batch_size=batch_size, collate_fn=dataset.collate_fn)
@@ -314,7 +330,7 @@ def _train(args, log, metrics_file):
         group_size = min(args.batch_size * accumulation, len(train_data) - step * args.batch_size)
       with torch.autocast(device_type=device.type, enabled=use_amp):
         logits = model(ids, mask)
-        loss = F.cross_entropy(logits, labels, reduction='sum') / group_size
+        loss = model.compute_loss(logits, labels, reduction='sum') / group_size
       scaler.scale(loss).backward()
       if (step + 1) % accumulation == 0 or step + 1 == len(train_dataloader):
         scaler.step(optimizer)
@@ -325,13 +341,15 @@ def _train(args, log, metrics_file):
             f"elapsed {time.monotonic() - start:.1f}s | AMP scale {scaler.get_scale():g}")
 
     # Evaluate both splits with dropout disabled at the same end-of-epoch weights.
-    train_acc, train_f1, *_, train_loss = model_eval(train_eval, model, device)
-    dev_acc, dev_f1, *_, dev_loss = model_eval(dev_dataloader, model, device)
+    train_acc, train_f1, train_pred, train_true, *_, train_loss = model_eval(train_eval, model, device)
+    dev_acc, dev_f1, dev_pred, dev_true, *_, dev_loss = model_eval(dev_dataloader, model, device)
     if not (math.isfinite(train_loss) and math.isfinite(dev_loss)):
       raise FloatingPointError("Non-finite evaluation loss")
     metrics = dict(epoch=epoch + 1, train_loss=train_loss, train_accuracy=float(train_acc),
                    train_macro_f1=float(train_f1), dev_loss=dev_loss, dev_accuracy=float(dev_acc),
                    dev_macro_f1=float(dev_f1),
+                   train_mae=float(mean_absolute_error(train_true, train_pred)),
+                   dev_mae=float(mean_absolute_error(dev_true, dev_pred)),
                    optimizer_steps=optimizer.state[next(model.classifier.parameters())]['step'])
     if epoch == 0:
       writer = csv.DictWriter(metrics_file, fieldnames=metrics.keys())
@@ -339,7 +357,8 @@ def _train(args, log, metrics_file):
     writer.writerow(metrics)
     metrics_file.flush()
     log(f"Epoch {epoch + 1} | train loss {train_loss:.6f} accuracy {train_acc:.6f} macro-F1 {train_f1:.6f}"
-        f" | dev loss {dev_loss:.6f} accuracy {dev_acc:.6f} macro-F1 {dev_f1:.6f}")
+        f" MAE {metrics['train_mae']:.6f} | dev loss {dev_loss:.6f} accuracy {dev_acc:.6f}"
+        f" macro-F1 {dev_f1:.6f} MAE {metrics['dev_mae']:.6f}")
     if dev_acc > best_dev_acc:
       best_dev_acc = dev_acc
       best_epoch = epoch + 1
@@ -354,6 +373,8 @@ def test(args):
   device = get_device(args)
   output_dir = Path(args.output)
   saved = torch.load(output_dir / args.checkpoint, map_location='cpu', weights_only=True)
+  if args.loss != saved['args']['loss']:
+    raise ValueError("Use the same loss and decoding rule for prediction as for training")
   if args.max_length != saved['args']['max_length']:
     raise ValueError("Use the same max_length for prediction as for training")
   if args.pooling != saved['args']['pooling']:

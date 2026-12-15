@@ -28,8 +28,8 @@ def load_experiment(path=None):
     width = getattr(args, 'mlp_hidden_size', None)
     if type(width) is not int or width < 1:
       raise ValueError("model.mlp_hidden_size must be a positive integer for the MLP head")
-  if args.loss != 'ce' or args.use_rdrop:
-    raise ValueError("This experiment supports CE without R-Drop")
+  if args.loss not in ('ce', 'coral') or args.use_rdrop:
+    raise ValueError("This experiment supports CE or CORAL without R-Drop")
   if args.fine_tune_mode not in ('last-linear-layer', 'full-model'):
     raise ValueError(f"Unknown fine_tune_mode: {args.fine_tune_mode}")
   if min(args.batch_size, args.eval_batch_size, args.gradient_accumulation_steps, args.epochs, args.max_length) < 1:

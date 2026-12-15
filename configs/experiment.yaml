@@ -4,7 +4,7 @@ paths:
   dev: data/ids-sst-dev.csv
   test: data/ids-sst-test-student.csv
   pretrained: pretrained/gpt2
-  output: outputs/sst_attention_mlp
+  output: outputs/sst_attention_mlp_coral
   checkpoint: best.pt
   log: train.log
   metrics: metrics.csv
@@ -19,7 +19,7 @@ model:
   pooling: attention
   classifier: mlp
   mlp_hidden_size: 256
-  loss: ce
+  loss: coral
   use_rdrop: false
   rdrop_alpha: 1.0
 

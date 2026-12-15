@@ -51,6 +51,7 @@ class AttentionPoolingTests(unittest.TestCase):
     args = load_experiment()
     args.device = 'cpu'
     args.classifier = 'linear'
+    args.loss = 'ce'
     args.max_length = 8
     cfg = GPT2Config(vocab_size=7, n_positions=8, n_embd=12, n_head=2, n_layer=1)
     with tempfile.TemporaryDirectory() as directory, torch.random.fork_rng(devices=[]):

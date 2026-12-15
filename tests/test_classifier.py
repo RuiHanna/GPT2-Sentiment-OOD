@@ -10,6 +10,7 @@ from transformers import GPT2Config, GPT2Model
 
 import classifier
 from config import load_experiment
+from modules.coral import CoralHead, coral_decode, coral_loss
 
 
 class ClassifierTests(unittest.TestCase):
@@ -22,6 +23,7 @@ class ClassifierTests(unittest.TestCase):
     self.args.device = 'cpu'
     self.args.classifier = 'linear'
     self.args.pooling = 'attention'
+    self.args.loss = 'ce'
     self.args.max_length = 8
     cfg = GPT2Config(vocab_size=3, n_positions=8, n_embd=12, n_head=2, n_layer=1)
     GPT2Model(cfg).save_pretrained(tmp.name, safe_serialization=False)
@@ -64,7 +66,10 @@ class ClassifierTests(unittest.TestCase):
     pooled = model.pooling(result['last_hidden_state'], mask)
     torch.testing.assert_close(calls[0][0], pooled)
     torch.testing.assert_close(result['logits'], head(calls[0][1]))
-    loss = torch.nn.functional.cross_entropy(result['logits'], torch.tensor([0, 4]))
+    labels = torch.tensor([0, 4])
+    loss = model.compute_loss(result['logits'], labels)
+    torch.testing.assert_close(loss, torch.nn.functional.cross_entropy(result['logits'], labels))
+    torch.testing.assert_close(model.decode(result['logits']), result['logits'].argmax(dim=1))
     loss.backward()
     for layer in (head[0], head[2], model.pooling.score):
       grad = layer.weight.grad
@@ -86,6 +91,65 @@ class ClassifierTests(unittest.TestCase):
     for name in ('gpt', 'pooling'):
       torch.testing.assert_close(getattr(mlp, name).state_dict(), getattr(linear, name).state_dict(),
                                  rtol=0, atol=0)
+
+  def test_coral_preserves_mlp_features_and_rng(self):
+    args = self.args
+    args.classifier, args.mlp_hidden_size = 'mlp', 7
+    with torch.random.fork_rng(devices=[]):
+      torch.random.default_generator.manual_seed(args.seed)
+      ce = classifier.GPT2SentimentClassifier(args).eval()
+      rng = torch.get_rng_state()
+      args.loss = 'coral'
+      torch.random.default_generator.manual_seed(args.seed)
+      coral = classifier.GPT2SentimentClassifier(args).eval()
+      self.assertTrue(torch.equal(torch.get_rng_state(), rng))
+    for control, ordinal in ((ce.gpt, coral.gpt), (ce.pooling, coral.pooling),
+                             (ce.classifier[0], coral.classifier[0])):
+      torch.testing.assert_close(control.state_dict(), ordinal.state_dict(), atol=0, rtol=0)
+    self.assertIsInstance(coral.classifier[-1], CoralHead)
+    # Use a known nonzero slope to check gradients into the shared feature layers.
+    with torch.no_grad():
+      coral.classifier[-1].score.weight.fill_(0.1)
+    ids = torch.tensor([[0, 1, 2], [1, 1, 0]])
+    mask = torch.tensor([[1, 1, 0], [1, 1, 1]])
+    labels = torch.tensor([0, 4])
+    logits = coral(ids, mask)
+    self.assertEqual(logits.shape, (2, 4))
+    torch.testing.assert_close(coral.decode(logits), coral_decode(logits))
+    loss = coral.compute_loss(logits, labels)
+    torch.testing.assert_close(loss, coral_loss(logits, labels))
+    torch.testing.assert_close(coral.compute_loss(logits, labels, reduction='sum'), 2 * loss)
+    loss.backward()
+    for layer in (coral.classifier[-1].score, coral.classifier[0], coral.pooling.score):
+      self.assertTrue(torch.isfinite(layer.weight.grad).all())
+      self.assertGreater(layer.weight.grad.abs().sum().item(), 0)
+
+  @patch.object(classifier, 'TQDM_DISABLE', True)
+  def test_coral_checkpoint_and_unlabeled_prediction(self):
+    args = self.args
+    args.classifier, args.mlp_hidden_size, args.loss = 'mlp', 7, 'coral'
+    args.dev = str(self.directory / 'labeled.tsv')
+    args.test = str(self.directory / 'unlabeled.tsv')
+    rows = [f"X{i}\ta\t{i}\n" for i in range(5)]
+    Path(args.dev).write_text("id\tsentence\tsentiment\n" + ''.join(rows), encoding='utf-8')
+    Path(args.test).write_text("id\tsentence\nTestA\ta\nTestB\tba\n", encoding='utf-8')
+    model = classifier.GPT2SentimentClassifier(args).eval()
+    # Four positive scores must decode to class 4, which argmax cannot return.
+    with torch.no_grad():
+      model.classifier[-1].score.weight.zero_()
+      model.classifier[-1].bias.fill_(3.)
+    optimizer = classifier.AdamW(model.parameters())
+    classifier.save_model(model, optimizer, args, {'epoch': 1})
+    saved = torch.load(self.directory / args.checkpoint, weights_only=True)
+    self.assertEqual(saved['args']['loss'], 'coral')
+    torch.testing.assert_close(saved['model'], model.state_dict(), atol=0, rtol=0)
+    classifier.test(args)
+    for filename, expected_ids in ((args.dev_out, [f'X{i}' for i in range(5)]),
+                                   (args.test_out, ['TestA', 'TestB'])):
+      with (self.directory / filename).open(encoding='utf-8') as stream:
+        predictions = list(csv.DictReader(stream, delimiter='\t'))
+      self.assertEqual([row['id'] for row in predictions], expected_ids)
+      self.assertEqual([int(row['Predicted_Sentiment']) for row in predictions], [4] * len(expected_ids))
 
   def test_existing_run_is_preserved_before_logs_are_opened(self):
     args = self.args
@@ -109,7 +173,13 @@ class ClassifierTests(unittest.TestCase):
     scores = [(0.6, 0.5, 1.3), (0.4, 0.3, 1.4),
               (0.8, 0.7, 1.1), (0.6, 0.4, 1.2),
               (1.0, 1.0, 0.6), (0.4, 0.5, 1.0)]
-    with patch.object(classifier, 'model_eval', side_effect=scores):
+    truth = list(range(5))
+    evaluations = []
+    for accuracy, f1, loss in scores:
+      n = round(accuracy * len(truth))
+      predictions = truth[:n] + [(x + 1) % 5 for x in truth[n:]]
+      evaluations.append((accuracy, f1, predictions, truth, ['a'] * 5, list('ABCDE'), loss))
+    with patch.object(classifier, 'model_eval', side_effect=evaluations):
       classifier.train(args)
     saved = torch.load(self.directory / args.checkpoint, weights_only=True)
     self.assertEqual(saved['epoch'], 2)

@@ -1,8 +1,57 @@
-# GPT-2 电影评论五级情感分类
+# GPT-2 电影评论五级情感分类 · SST-5
 
 项目基于 CS224N 起始代码实现 GPT-2 Small、AdamW 和 SST-5 情感分类。
-模型可选择最后一个有效词元或独立的注意力池化层，再用线性或 MLP 分类头预测情感等级。
-支持普通交叉熵（CE）和 CORAL 序数回归，两种目标均可启用 R-Drop。AP-OOD 使用独立分支。
+当前默认配置为 **Attention Pooling + MLP Head + CORAL + R-Drop**。
+五组实验共用 [configs/experiment.yaml](configs/experiment.yaml) 和同一个训练入口。
+模型保留逐词元特征接口，供后续 AP-OOD 使用。
+
+## 五组 SST-5 实验结果
+
+五组实验分别从同一份 GPT-2 Small 预训练权重开始，全量微调 5 轮。
+每组按验证集 Accuracy 选择最佳轮次，并列时保留较早的一轮。表中同组的训练集和验证集指标来自同一个检查点。
+测试集未参与训练和选模。
+
+| 模型 | 最佳轮次 | 数据集 | 正确数 / 样本数 | Loss | Accuracy | Macro-F1 | MAE ↓ |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline · CE | 2 | 训练集 | 5,356 / 8,544 | 0.9154 | 62.69% | 0.6111 | 0.4208 |
+| Attention Pooling + Linear · CE | 5 | 训练集 | 6,844 / 8,544 | 0.5046 | 80.10% | 0.7943 | 0.2048 |
+| Attention Pooling + MLP · CE | 3 | 训练集 | 5,783 / 8,544 | 0.7757 | 67.68% | 0.6323 | 0.3407 |
+| Attention Pooling + MLP · CORAL | 3 | 训练集 | 5,221 / 8,544 | 1.2257 | 61.11% | 0.6104 | 0.4051 |
+| Attention Pooling + MLP · CORAL + R-Drop | 5 | 训练集 | 4,973 / 8,544 | 1.0631 | 58.20% | 0.5860 | 0.4208 |
+| Baseline · CE | 2 | 验证集 | 559 / 1,101 | 1.1402 | 50.77% | **0.4907** | 0.5976 |
+| Attention Pooling + Linear · CE | 5 | 验证集 | 572 / 1,101 | 1.3447 | 51.95% | 0.4895 | 0.5985 |
+| Attention Pooling + MLP · CE | 3 | 验证集 | 577 / 1,101 | 1.1731 | **52.41%** | 0.4702 | **0.5704** |
+| Attention Pooling + MLP · CORAL | 3 | 验证集 | 510 / 1,101 | 1.4977 | 46.32% | 0.4623 | 0.6467 |
+| Attention Pooling + MLP · CORAL + R-Drop | 5 | 验证集 | 497 / 1,101 | 1.5281 | 45.14% | 0.4460 | 0.6839 |
+
+MAE 表示预测等级与真实等级的平均绝对差，越小越好。前三组原始日志没有 MAE，表中对应数值由各组最佳模型的混淆矩阵复算。
+表中 Loss 均为轮末关闭 Dropout 后的平均任务损失，第五组的 Loss 不含 KL 项。
+五分类交叉熵（CE）与 CORAL 的损失定义不同，跨两种目标比较时请看 Accuracy、Macro-F1 和 MAE。
+
+### 逐项对照
+
+复核时重新加载了五个最佳检查点，逐条比对了 1,101 条验证集预测。以下差值按未舍入的指标计算。
+
+- **加入 Attention Pooling** 后，线性分类头纠正了 Baseline 的 120 条错误，也将原本正确的 107 条判错。
+  净多答对 13 条，Accuracy 提升 1.18 个百分点，Macro-F1 下降 0.0012，平均交叉熵上升 0.2045。
+- **保留 Attention Pooling，换用 MLP** 后，模型纠正了上一组的 118 条错误，也将原本正确的 113 条判错。
+  净多答对 5 条，Accuracy 提升 0.45 个百分点，Macro-F1 下降 0.0193，平均交叉熵降低 0.1717。
+- **保留 Attention Pooling 和 MLP，改用 CORAL** 后，模型纠正了上一组的 153 条错误，也将原本正确的 220 条判错。
+  净少答对 67 条，Accuracy 下降 6.09 个百分点，Macro-F1 下降 0.0079，MAE 上升 0.0763。
+  其中 0 级和 4 级合计多答对 101 条，2 级多答对 7 条，1 级和 3 级合计少答对 175 条。
+  相差至少两级的预测从 95 条增加到 106 条。
+- **在 CORAL 上开启 R-Drop** 后，模型纠正了上一组的 112 条错误，也将原本正确的 125 条判错。
+  净少答对 13 条，Accuracy 下降 1.18 个百分点，Macro-F1 下降 0.0163，MAE 上升 0.0372。
+  其中 0 级和 4 级合计多答对 32 条，2 级少答对 1 条，1 级和 3 级合计少答对 44 条。
+  相差至少两级的预测从 106 条增加到 126 条。
+
+第五组在第 5 轮答对 497 条，比第 3 轮多答对 1 条，因此按 Accuracy 选中第 5 轮。
+在这次单随机种子实验中，Attention Pooling + MLP + CE 的验证集 Accuracy 最高、MAE 最低，Baseline 的 Macro-F1 最高。
+R-Drop 的实验结果仅对应本次 CORAL 配置和权重系数 1.0。
+
+五组使用相同的[训练设置](configs/experiment.yaml)。随机种子为 11711，最大序列长度为 128，
+分类头 Dropout 为 0.3。AdamW 学习率为 2e-5，权重衰减为 0.01。
+训练每批 8 条，梯度累积 1 步，评估每批 64 条。使用 CUDA 和 FP16，关闭梯度检查点。
 
 ## 环境和文件
 
@@ -46,22 +95,23 @@ python sanity_check.py
 ```
 
 前两项无需下载权重。单元测试使用随机初始化的小模型和合成文本，检查因果遮罩、填充、
-参数映射、池化权重、序数标签与解码、R-Drop 双向 KL 和梯度、梯度累积、输出保护和预测。最后一项使用本地 GPT-2 Small，
-将有效词元的隐藏状态与 Transformers 的参考实现比较。
+参数映射、池化权重、MLP 结构、CORAL 阈值和解码、R-Drop 的双向 KL 与梯度、
+训练和评估的前向次数、冻结主干、梯度累积、输出保护和预测。
+最后一项使用本地 GPT-2 Small，将有效词元的隐藏状态与 Transformers 的参考实现比较。
 
 ## SST-5 训练与预测
 
-在同一份 YAML 中选择池化方式、分类头、损失函数和独立输出目录。每次对照实验仅改变一个模型组件。
+在 `configs/experiment.yaml` 中选择池化方式、分类头、损失函数、R-Drop 开关和独立输出目录。每次对照实验仅改变一个模型组件。
 
-| 方案 | `model.pooling` | `model.classifier` | `model.loss` | `model.use_rdrop` | 本次实验目录 |
+| 方案 | `model.pooling` | `model.classifier` | `model.loss` | `model.use_rdrop` | `paths.output` |
 | --- | --- | --- | --- | --- | --- |
 | Baseline | `last_token` | `linear` | `ce` | `false` | `outputs/sst` |
-| Attention Pooling | `attention` | `linear` | `ce` | `false` | `outputs/sst_attention` |
+| Attention Pooling + Linear | `attention` | `linear` | `ce` | `false` | `outputs/sst_attention` |
 | Attention Pooling + MLP | `attention` | `mlp` | `ce` | `false` | `outputs/sst_attention_mlp` |
 | Attention Pooling + MLP + CORAL | `attention` | `mlp` | `coral` | `false` | `outputs/sst_attention_mlp_coral` |
 | Attention Pooling + MLP + CORAL + R-Drop | `attention` | `mlp` | `coral` | `true` | `outputs/sst_attention_mlp_coral_rdrop` |
 
-五组实验均从同一份预训练权重开始。注意力池化使用独立的可学习向量对最终隐藏层的每个词元打分，
+[注意力池化层](modules/attention_pooling.py)使用独立的可学习向量对最终隐藏层的每个词元打分，
 屏蔽填充位置后通过 Softmax 归一化，再对有效词元加权求和。向量初始化为零，因此初始表示为
 所有有效词元的均值。GPT-2 Small 的分类分支由此增加 768 个参数，与后续 OOD 分支不共享池化参数。
 
@@ -69,60 +119,89 @@ python sanity_check.py
 MLP 头先将 768 维向量映射到 `model.mlp_hidden_size` 指定的正整数宽度，再经过 GELU 和输出层。
 本次宽度为 256，Dropout 为 0.3。切回 `linear` 时会忽略隐藏层宽度，旧配置仍可直接使用。
 
-### 序数回归与评估
+### 输出与解码
 
-`model.loss: ce` 对五个类别使用交叉熵，取分数最高的类别。
-`model.loss: coral` 保留五级标签，将输出改为四个判断，依次预测等级是否大于 0、1、2、3。
-例如，等级 2 的训练目标为 `[1, 1, 0, 0]`。[CORAL 输出层](modules/coral.py)使用一个共享分数和
-四个有序偏置。初始化时，共享分数为零的样本在五个等级上具有等概率。推理时使用
-`model.decode(logits)` 统计超过 0.5 的累计概率个数，得到 0–4 的预测。
+两组 MLP 实验都使用 `Linear(768, 256) → GELU` 隐藏层。切换 `model.loss` 时，程序同时切换输出层、训练目标和解码方式。
+包含输出层在内，CE 和 CORAL 的 MLP 分类头分别有 198,149 和 197,124 个可训练参数。
 
-CORAL Loss 对每个样本的四项二元交叉熵求和，再对样本取平均。它与 CE 的数值尺度不同。
-横向比较使用 Accuracy、五类 Macro-F1 和 MAE。MAE 为预测等级与真实等级之差的绝对值的平均数，
-越小越好。两种模型均按验证集 Accuracy 最高选模，并列时保留最早的一轮。
+- `ce` 使用五个类别分数和交叉熵，预测分数最高的类别。
+- `coral` 使用[序数回归输出层](modules/coral.py)，将一个共享分数与四个降序排列的偏置相加。
+  四个输出依次对应等级是否大于 0、1、2、3。例如等级 2 的训练目标是 `[1, 1, 0, 0]`。
+  训练时对每个样本的四项二元交叉熵求和，再对样本取平均。预测时统计严格大于 0 的 logits 个数，
+  等价于统计严格超过 0.5 的累计概率个数，得到 0–4 的等级。
 
-### R-Drop
+### R-Drop 训练与评估
 
-将 `model.use_rdrop` 设为 `true` 后，训练对同一批样本做两次前向传播，分别随机采样 Dropout 掩码。
-两次任务损失取平均，再加上 `model.rdrop_alpha` 乘以[双向 KL 散度的平均值](modules/rdrop.py)。
-系数必须是有限的非负数，本次沿用 1.0。两次前向共享参数，均参与反向传播，有效批量保持不变。
-设为 `false` 时仅执行一次前向传播。验证和预测始终关闭 Dropout，每批仅前向一次。
+第五组沿用第四组的 CORAL 模型和超参数，设置 `model.use_rdrop` 为 `true`，使用独立的输出目录。
+训练时对同一批样本做两次前向传播，共享模型参数，每次独立采样 Dropout 掩码。
+两次任务损失取平均，加上 `model.rdrop_alpha` 乘以[对称 KL 散度](modules/rdrop.py)。
+两次前向都参与反向传播，有效批量保持不变。
 
-- CORAL 分别对四个超过阈值的概率计算伯努利分布的双向 KL，再对四项求和，与任务损失的归约方式一致。
-- CE 对五个类别的 Softmax 概率分布计算双向 KL。
+- CORAL 对每个阈值分别计算两次预测之间的双向 KL，取两个方向的平均值后对四个阈值求和。每个阈值对应一个伯努利分布。
+- CE 路径支持对五类 Softmax 分布计算对称 KL。表中三组 CE 实验均关闭 R-Drop。
+- `model.rdrop_alpha` 必须是有限的非负数。本次取 1.0。设为 0 时仍执行两次前向。
+  要恢复单次前向训练，请将 `model.use_rdrop` 设为 `false`。
 
-启用 R-Drop 后，`metrics.csv` 还会记录每轮训练期间按样本平均的任务损失 `online_task_loss`、
-双向 KL 均值 `online_symmetric_kl` 和联合损失 `online_objective`。
-`train_loss` 和 `dev_loss` 始终使用轮末权重，仅计算关闭 Dropout 后的任务损失，便于跨组对照。
+启用 R-Drop 后，`metrics.csv` 额外记录训练过程中按样本平均的三个量。
+
+| 字段 | 含义 | 第 5 轮 |
+| --- | --- | ---: |
+| `online_task_loss` | 两次前向的平均任务损失 | 1.170222 |
+| `online_symmetric_kl` | 对称 KL 散度 | 0.042646 |
+| `online_objective` | `online_task_loss + rdrop_alpha × online_symmetric_kl` | 1.212868 |
+
+这些值来自开启 Dropout 且模型权重不断更新的训练过程。轮末评估和预测均关闭 Dropout，每批只做一次前向传播。
+`train_loss` 和 `dev_loss` 使用同一份轮末权重，仅计算任务损失。
 
 ### 运行实验
 
-训练仅使用训练集和验证集。每轮结束后关闭 Dropout，在同一组权重上重新评估两个完整数据集。
-预测使用独立命令，需选择与检查点一致的池化、分类头、损失函数和最大序列长度。
+**开始新训练前，请检查 `paths.output`。** 如果目录中已有同名模型、训练日志或指标文件，
+训练入口会在写入前停止。为新实验指定一个空目录即可保留已有结果。
+
+训练仅使用训练集和验证集。
+每轮结束后关闭 Dropout，在同一个模型上重新计算两个完整数据集的平均损失、
+Accuracy、五类 Macro-F1 和 MAE。
 
 ```bash
 python classifier.py --config configs/experiment.yaml
+```
+
+要导出预测，请确保 `paths.output` 指向已有检查点的目录，并准备好 `paths.test` 指定的文件。
+`model.max_length`、`model.pooling`、`model.classifier` 和 `model.loss` 必须与训练时一致。
+使用 MLP 时还需匹配 `model.mlp_hidden_size`。
+
+```bash
 python classifier.py --config configs/experiment.yaml --predict
 ```
 
-在 YAML 中将 `fine_tune_mode` 设为 `full-model` 可微调整个模型，设为 `last-linear-layer` 可冻结主干。
+在 YAML 中将 `model.fine_tune_mode` 设为 `full-model` 可微调整个模型，设为 `last-linear-layer` 可冻结主干。
 每次更新的有效批量为 `batch_size × gradient_accumulation_steps`，评估使用单独的 `eval_batch_size`。
 FP16 只在 CUDA 训练时启用。预测命令使用已保存的最佳模型，输出验证集和测试集的制表符分隔文件。
 当前模型只输出 0–4，不做分布外拒识。
 
-训练输出保存在 `paths.output` 指定的本地目录。如果其中已有模型、训练日志或指标文件，训练入口会停止，
-请为新实验选择新目录。对已保存模型运行预测时，使用与其对应的配置快照，例如
-`python classifier.py --config outputs/sst/experiment.yaml --predict`。
+训练入口将以下文件保存到 `paths.output` 指定的本地目录。
 
 | 实验目录下的文件 | 内容 |
 | --- | --- |
-| `best.pt` | GPT-2 主干、所用池化层和分类头、优化器状态、配置、最佳轮次及其指标 |
+| `best.pt` | GPT-2 主干、所用池化层、分类头、优化器状态、配置、最佳轮次及其指标 |
 | `train.log` | 训练配置、设备、批次进度、混合精度缩放系数、每轮指标和保存记录 |
-| `metrics.csv` | 每轮训练集和验证集的 Loss、Accuracy、Macro-F1、MAE，以及累计完成的优化器更新次数。早期 CE 日志未记录 MAE |
+| `metrics.csv` | 每轮训练集和验证集的 Loss、Accuracy、Macro-F1、MAE，以及累计完成的优化器更新次数。启用 R-Drop 时另记三项训练过程指标 |
 
-调用 `model(input_ids, attention_mask, return_features=True)` 可同时获得 `logits`、
-`last_hidden_state`（批量大小 × 序列长度 × 隐藏维度）和 `last_token`。
-后续 OOD 模块可直接使用完整特征和原始 `attention_mask`。
+## 逐词元特征接口
+
+默认前向传播返回 logits。指定 `return_features=True` 可同时取得池化前的 GPT-2 逐词元特征。
+两种输出方式都使用 `model.decode` 获取情感等级。
+
+```python
+features = model(input_ids, attention_mask, return_features=True)
+logits = features["logits"]               # CORAL [batch, 4]，CE [batch, 5]
+predictions = model.decode(logits)        # [batch]，每项为 0–4
+tokens = features["last_hidden_state"]    # [batch, length, 768]
+last_token = features["last_token"]       # [batch, 768]
+```
+
+后续 AP-OOD 分支可将 `tokens` 和原始 `attention_mask` 传给独立的池化层，
+忽略掩码为 0 的填充位置。情感分类分支的池化参数由 `model.pooling` 单独持有。
 
 ## Original CS 224N Default Final Project: Build GPT-2
 

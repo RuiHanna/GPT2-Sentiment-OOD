@@ -22,8 +22,14 @@ def load_experiment(path=None):
   args = SimpleNamespace(**settings['paths'], **settings['model'], **settings['training'])
   if args.pooling not in ('last_token', 'attention'):
     raise ValueError(f"Unknown pooling mode: {args.pooling}")
-  if args.classifier != 'linear' or args.loss != 'ce' or args.use_rdrop:
-    raise ValueError("This experiment supports linear classification and CE without R-Drop")
+  if args.classifier not in ('linear', 'mlp'):
+    raise ValueError(f"Unknown classifier: {args.classifier}")
+  if args.classifier == 'mlp':
+    width = getattr(args, 'mlp_hidden_size', None)
+    if type(width) is not int or width < 1:
+      raise ValueError("model.mlp_hidden_size must be a positive integer for the MLP head")
+  if args.loss != 'ce' or args.use_rdrop:
+    raise ValueError("This experiment supports CE without R-Drop")
   if args.fine_tune_mode not in ('last-linear-layer', 'full-model'):
     raise ValueError(f"Unknown fine_tune_mode: {args.fine_tune_mode}")
   if min(args.batch_size, args.eval_batch_size, args.gradient_accumulation_steps, args.epochs, args.max_length) < 1:

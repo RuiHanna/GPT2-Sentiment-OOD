@@ -51,9 +51,19 @@ class GPT2SentimentClassifier(torch.nn.Module):
     self.frozen = config.fine_tune_mode == 'last-linear-layer'
     self.gpt.requires_grad_(not self.frozen)
     self.gpt.config.gradient_checkpointing = config.gradient_checkpointing
+    hidden_size = self.gpt.config.hidden_size
+    # Both heads apply the same single dropout to the pooled representation.
     self.dropout = torch.nn.Dropout(config.dropout)
-    self.classifier = torch.nn.Linear(self.gpt.config.hidden_size, self.num_labels)
-    self.pooling = AttentionPooling(self.gpt.config.hidden_size) if config.pooling == 'attention' else None
+    self.classifier = torch.nn.Linear(hidden_size, self.num_labels)
+    if config.classifier == 'mlp':
+      # Replace the linear head without changing the RNG state used for batch shuffling.
+      with torch.random.fork_rng(devices=[]):
+        self.classifier = torch.nn.Sequential(
+          torch.nn.Linear(hidden_size, config.mlp_hidden_size),
+          torch.nn.GELU(),
+          torch.nn.Linear(config.mlp_hidden_size, self.num_labels),
+        )
+    self.pooling = AttentionPooling(hidden_size) if config.pooling == 'attention' else None
     self.train()
 
   def train(self, mode=True):
@@ -321,7 +331,8 @@ def _train(args, log, metrics_file):
       raise FloatingPointError("Non-finite evaluation loss")
     metrics = dict(epoch=epoch + 1, train_loss=train_loss, train_accuracy=float(train_acc),
                    train_macro_f1=float(train_f1), dev_loss=dev_loss, dev_accuracy=float(dev_acc),
-                   dev_macro_f1=float(dev_f1), optimizer_steps=optimizer.state[model.classifier.weight]['step'])
+                   dev_macro_f1=float(dev_f1),
+                   optimizer_steps=optimizer.state[next(model.classifier.parameters())]['step'])
     if epoch == 0:
       writer = csv.DictWriter(metrics_file, fieldnames=metrics.keys())
       writer.writeheader()
@@ -347,6 +358,9 @@ def test(args):
     raise ValueError("Use the same max_length for prediction as for training")
   if args.pooling != saved['args']['pooling']:
     raise ValueError("Use the same pooling mode for prediction as for training")
+  if args.classifier != saved['args']['classifier'] or (
+      args.classifier == 'mlp' and args.mlp_hidden_size != saved['args']['mlp_hidden_size']):
+    raise ValueError("Use the same classifier type and hidden size for prediction as for training")
   model = GPT2SentimentClassifier(args)
   model.load_state_dict(saved['model'])
   del saved

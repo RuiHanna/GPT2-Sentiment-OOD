@@ -4,7 +4,7 @@ paths:
   dev: data/ids-sst-dev.csv
   test: data/ids-sst-test-student.csv
   pretrained: pretrained/gpt2
-  output: outputs/sst_attention
+  output: outputs/sst_attention_mlp
   checkpoint: best.pt
   log: train.log
   metrics: metrics.csv
@@ -17,7 +17,8 @@ model:
   max_length: 128
   dropout: 0.3
   pooling: attention
-  classifier: linear
+  classifier: mlp
+  mlp_hidden_size: 256
   loss: ce
   use_rdrop: false
   rdrop_alpha: 1.0

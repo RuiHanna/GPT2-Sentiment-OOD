@@ -20,6 +20,8 @@ class ClassifierTests(unittest.TestCase):
     self.args = load_experiment()
     self.args.pretrained = self.args.output = tmp.name
     self.args.device = 'cpu'
+    self.args.classifier = 'linear'
+    self.args.pooling = 'attention'
     self.args.max_length = 8
     cfg = GPT2Config(vocab_size=3, n_positions=8, n_embd=12, n_head=2, n_layer=1)
     GPT2Model(cfg).save_pretrained(tmp.name, safe_serialization=False)
@@ -38,6 +40,52 @@ class ClassifierTests(unittest.TestCase):
     result['logits'].sum().backward()
     self.assertTrue(all(p.grad is None for p in model.gpt.parameters()))
     self.assertIsNotNone(model.classifier.weight.grad)
+
+  def test_mlp_width_dropout_and_gradients(self):
+    args = self.args
+    args.classifier = 'mlp'
+    args.mlp_hidden_size = 7
+    args.dropout = 0.25
+    model = classifier.GPT2SentimentClassifier(args).train()
+    head = model.classifier
+    self.assertIsInstance(head, torch.nn.Sequential)
+    self.assertEqual([type(layer) for layer in head], [torch.nn.Linear, torch.nn.GELU, torch.nn.Linear])
+    self.assertEqual(head[0].weight.shape, (7, 12))
+    self.assertEqual(head[2].weight.shape, (5, 7))
+    self.assertEqual(model.dropout.p, args.dropout)
+
+    ids = torch.tensor([[0, 1, 2], [1, 1, 0]])
+    mask = torch.tensor([[1, 1, 0], [1, 1, 1]])
+    calls = []
+    hook = model.dropout.register_forward_hook(lambda _, inputs, out: calls.append((inputs[0], out)))
+    self.addCleanup(hook.remove)
+    result = model(ids, mask, return_features=True)
+    self.assertEqual(len(calls), 1)
+    pooled = model.pooling(result['last_hidden_state'], mask)
+    torch.testing.assert_close(calls[0][0], pooled)
+    torch.testing.assert_close(result['logits'], head(calls[0][1]))
+    loss = torch.nn.functional.cross_entropy(result['logits'], torch.tensor([0, 4]))
+    loss.backward()
+    for layer in (head[0], head[2], model.pooling.score):
+      grad = layer.weight.grad
+      self.assertIsNotNone(grad)
+      self.assertTrue(torch.isfinite(grad).all())
+      self.assertGreater(grad.abs().sum().item(), 0)
+
+  def test_mlp_switch_preserves_backbone_pooling_and_rng(self):
+    args = self.args
+    with torch.random.fork_rng(devices=[]):
+      torch.random.default_generator.manual_seed(args.seed)
+      linear = classifier.GPT2SentimentClassifier(args)
+      rng = torch.get_rng_state()
+      args.classifier = 'mlp'
+      args.mlp_hidden_size = 7
+      torch.random.default_generator.manual_seed(args.seed)
+      mlp = classifier.GPT2SentimentClassifier(args)
+      self.assertTrue(torch.equal(torch.get_rng_state(), rng))
+    for name in ('gpt', 'pooling'):
+      torch.testing.assert_close(getattr(mlp, name).state_dict(), getattr(linear, name).state_dict(),
+                                 rtol=0, atol=0)
 
   def test_existing_run_is_preserved_before_logs_are_opened(self):
     args = self.args
@@ -73,6 +121,8 @@ class ClassifierTests(unittest.TestCase):
     args = self.args
     args.epochs, args.batch_size, args.gradient_accumulation_steps = 1, 2, 2
     args.fine_tune_mode = 'full-model'
+    args.classifier = 'mlp'
+    args.mlp_hidden_size = 7
     args.train = args.dev = str(self.directory / 'labeled.tsv')
     args.test = str(self.directory / 'unlabeled.tsv')
     rows = [f"X{i}\t{'ab' * (i+1)}\t{i}\n" for i in range(5)]
@@ -81,6 +131,10 @@ class ClassifierTests(unittest.TestCase):
     classifier.train(args)
     saved = torch.load(self.directory / args.checkpoint, weights_only=True)
     self.assertEqual(saved['epoch'], 1)
+    self.assertEqual(saved['args']['classifier'], 'mlp')
+    self.assertEqual(saved['args']['mlp_hidden_size'], 7)
+    self.assertEqual(saved['model']['classifier.0.weight'].shape, (7, 12))
+    self.assertEqual(saved['model']['classifier.2.weight'].shape, (5, 7))
     self.assertIn('Training complete', (self.directory / args.log).read_text(encoding='utf-8'))
     with (self.directory / args.metrics).open(encoding='utf-8') as stream:
       rows = list(csv.DictReader(stream))

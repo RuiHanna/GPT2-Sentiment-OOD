@@ -39,6 +39,17 @@ class ClassifierTests(unittest.TestCase):
     self.assertTrue(all(p.grad is None for p in model.gpt.parameters()))
     self.assertIsNotNone(model.classifier.weight.grad)
 
+  def test_existing_run_is_preserved_before_logs_are_opened(self):
+    args = self.args
+    for name in (args.metrics, args.log, args.checkpoint):
+      with self.subTest(name=name):
+        path = self.directory / name
+        path.write_bytes(b"existing run")
+        with self.assertRaises(FileExistsError):
+          classifier.train(args)
+        self.assertEqual(path.read_bytes(), b"existing run")
+        path.unlink()
+
   @patch.object(classifier, 'TQDM_DISABLE', True)
   def test_best_checkpoint_uses_dev_accuracy(self):
     args = self.args

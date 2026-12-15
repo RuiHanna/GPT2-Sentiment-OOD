@@ -1,23 +1,8 @@
-# GPT-2 电影评论五级情感分类 · SST-5 Baseline
+# GPT-2 电影评论五级情感分类
 
 项目基于 CS224N 起始代码实现 GPT-2 Small、AdamW 和 SST-5 线性分类头。
-分类模型取最后一个有效词元的隐藏状态，经过 Dropout 和线性层得到五类 logits。
-训练使用交叉熵。Attention Pooling、MLP、CORAL、R-Drop 和 AP-OOD 留到后续阶段。
-
-## Baseline 实验结果
-
-用本地 GPT-2 Small 权重初始化，训练 5 轮。按验证集 Accuracy 选出**第 2 轮**的模型。
-下表是重新加载该检查点后，在完整训练集和验证集上的复核结果。两组指标来自同一轮，
-测试集未参与训练和选模。
-
-| 数据集 | 样本数 | 正确数 | 平均交叉熵 | Accuracy | Macro-F1 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 训练集 | 8,544 | 5,356 | 0.9154 | 62.69% | 0.6111 |
-| 验证集 | 1,101 | 559 | 1.1402 | **50.77%** | **0.4907** |
-
-本次采用 [统一配置](configs/experiment.yaml) 全量微调，随机种子为 11711。
-最大序列长度为 128，分类头 Dropout 为 0.3。AdamW 学习率为 2e-5，权重衰减为 0.01。
-训练每批 8 条，梯度累积 1 步，评估每批 64 条。使用 CUDA 和 FP16，关闭梯度检查点。
+分类模型可选择最后一个有效词元或独立的注意力池化层，再通过 Dropout 和线性层得到五类 logits。
+两种方案都使用交叉熵。MLP、CORAL、R-Drop 和 AP-OOD 留到后续阶段。
 
 ## 环境和文件
 
@@ -61,54 +46,49 @@ python sanity_check.py
 ```
 
 前两项无需下载权重。单元测试使用随机初始化的小模型和合成文本，检查因果遮罩、填充、
-参数映射、反向传播、冻结主干、梯度累积和预测。最后一项使用本地 GPT-2 Small，
+参数映射、池化权重、反向传播、冻结主干、梯度累积、输出保护和预测。最后一项使用本地 GPT-2 Small，
 将有效词元的隐藏状态与 Transformers 的参考实现比较。
 
-## 训练和预测
+## SST-5 训练与预测
+
+在同一份 YAML 中切换 `model.pooling` 和 `paths.output`，保持其余设置不变。
+
+| 方案 | `model.pooling` | 本次实验目录 |
+| --- | --- | --- |
+| Baseline | `last_token` | `outputs/sst` |
+| Attention Pooling | `attention` | `outputs/sst_attention` |
+
+两组实验均从同一份预训练权重开始。注意力池化使用独立的可学习向量对最终隐藏层的每个词元打分，
+屏蔽填充位置后通过 Softmax 归一化，再对有效词元加权求和。向量初始化为零，因此初始表示为
+所有有效词元的均值。GPT-2 Small 的分类分支由此增加 768 个参数，与后续 OOD 分支不共享池化参数。
 
 通过检查后，用同一个入口分别执行训练和预测。训练仅使用训练集和验证集。
 每轮结束后关闭 Dropout，在同一个模型上重新计算两个完整数据集的每样本平均交叉熵、
 Accuracy 和五类 Macro-F1。验证集 Accuracy 最高的轮次为最佳轮次，并列时保留最早的一轮。
 
-**再次训练前请先检查 `paths.output`。** 这一版训练入口会重写同名日志和指标文件，
-并在保存最佳模型时替换同名检查点。为保留已有结果，请在 YAML 中为新实验指定空目录。
-
-以下命令启动训练并逐轮验证。
-
 ```bash
 python classifier.py --config configs/experiment.yaml
-```
-
-如需预测，请确认 `paths.output` 指向已有的检查点目录，`max_length` 与训练时一致，
-并已准备好 `paths.test` 指定的文件。以下命令加载最佳模型并导出验证集和测试集预测。
-
-```bash
 python classifier.py --config configs/experiment.yaml --predict
 ```
 
 在 YAML 中将 `fine_tune_mode` 设为 `full-model` 可微调整个模型，设为 `last-linear-layer` 可冻结主干。
 每次更新的有效批量为 `batch_size × gradient_accumulation_steps`，评估使用单独的 `eval_batch_size`。
-FP16 只在 CUDA 训练时启用。预测文件采用制表符分隔，情感标签为 0–4。
-所有训练输出均保存在 `paths.output` 指定的本地目录。
+FP16 只在 CUDA 训练时启用。预测命令使用已保存的最佳模型，输出验证集和测试集的制表符分隔文件。
+当前模型只输出 0–4，不做分布外拒识。
 
-| 默认文件 | 内容 |
+训练输出保存在 `paths.output` 指定的本地目录。如果其中已有模型、训练日志或指标文件，训练入口会停止，
+请为新实验选择新目录。对已保存模型运行预测时，使用与其对应的配置快照，例如
+`python classifier.py --config outputs/sst/experiment.yaml --predict`。
+
+| 实验目录下的文件 | 内容 |
 | --- | --- |
-| `outputs/sst/best.pt` | 自实现 GPT-2 主干、线性分类头、优化器状态、配置、最佳轮次及其指标 |
-| `outputs/sst/train.log` | 训练配置、设备、批次进度、混合精度缩放系数、每轮指标和保存记录 |
-| `outputs/sst/metrics.csv` | 每轮训练集和验证集的三项指标，以及累计完成的优化器更新次数 |
+| `best.pt` | GPT-2 主干、所用池化层、线性分类头、优化器状态、配置、最佳轮次及其指标 |
+| `train.log` | 训练配置、设备、批次进度、混合精度缩放系数、每轮指标和保存记录 |
+| `metrics.csv` | 每轮训练集和验证集的三项指标，以及累计完成的优化器更新次数 |
 
-## 逐词元特征接口
-
-默认前向传播返回五类 logits。传入 `return_features=True` 时，一次前向传播还可取出
-GPT-2 最后一层的完整词元表示。后续 OOD 分支可将 `last_hidden_state` 与原始
-`attention_mask` 一起传给自己的池化层，忽略掩码为 0 的填充位置。
-
-```python
-features = model(input_ids, attention_mask, return_features=True)
-logits = features["logits"]                     # [batch, 5]
-tokens = features["last_hidden_state"]          # [batch, length, 768]
-last_token = features["last_token"]             # [batch, 768]
-```
+调用 `model(input_ids, attention_mask, return_features=True)` 可同时获得 `logits`、
+`last_hidden_state`（批量大小 × 序列长度 × 隐藏维度）和 `last_token`。
+后续 OOD 模块可直接使用完整特征和原始 `attention_mask`。
 
 ## Original CS 224N Default Final Project: Build GPT-2
 

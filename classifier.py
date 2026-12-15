@@ -21,6 +21,7 @@ from sklearn.metrics import f1_score, accuracy_score
 
 from config import load_experiment
 from models.gpt2 import GPT2Model
+from modules.attention_pooling import AttentionPooling
 from optimizer import AdamW
 from tqdm import tqdm
 
@@ -39,7 +40,7 @@ def seed_everything(seed):
 
 
 class GPT2SentimentClassifier(torch.nn.Module):
-  """Predict sentiment from the last non-padding token of our GPT-2 decoder."""
+  """Classify the last valid token or an attention-weighted GPT-2 representation."""
 
   def __init__(self, config):
     super().__init__()
@@ -52,6 +53,7 @@ class GPT2SentimentClassifier(torch.nn.Module):
     self.gpt.config.gradient_checkpointing = config.gradient_checkpointing
     self.dropout = torch.nn.Dropout(config.dropout)
     self.classifier = torch.nn.Linear(self.gpt.config.hidden_size, self.num_labels)
+    self.pooling = AttentionPooling(self.gpt.config.hidden_size) if config.pooling == 'attention' else None
     self.train()
 
   def train(self, mode=True):
@@ -63,7 +65,10 @@ class GPT2SentimentClassifier(torch.nn.Module):
   def forward(self, input_ids, attention_mask, return_features=False):
     """Return raw logits for CE, optionally alongside the token features for OOD."""
     features = self.gpt(input_ids, attention_mask)
-    logits = self.classifier(self.dropout(features['last_token']))
+    pooled = features['last_token']
+    if self.pooling is not None:
+      pooled = self.pooling(features['last_hidden_state'], attention_mask)
+    logits = self.classifier(self.dropout(pooled))
     if return_features:
       return {'logits': logits, **features}
     return logits
@@ -242,6 +247,9 @@ def save_model(model, optimizer, args, metrics):
 def train(args):
   output = Path(args.output)
   output.mkdir(parents=True, exist_ok=True)
+  for name in (args.checkpoint, args.log, args.metrics):
+    if (output / name).exists():
+      raise FileExistsError(f"Existing run at {output / name}. Choose a new paths.output in the YAML.")
   with (output / args.log).open('w', encoding='utf-8') as log_file, \
        (output / args.metrics).open('w', encoding='utf-8', newline='') as metrics_file:
     def log(message):
@@ -337,6 +345,8 @@ def test(args):
   saved = torch.load(output_dir / args.checkpoint, map_location='cpu', weights_only=True)
   if args.max_length != saved['args']['max_length']:
     raise ValueError("Use the same max_length for prediction as for training")
+  if args.pooling != saved['args']['pooling']:
+    raise ValueError("Use the same pooling mode for prediction as for training")
   model = GPT2SentimentClassifier(args)
   model.load_state_dict(saved['model'])
   del saved

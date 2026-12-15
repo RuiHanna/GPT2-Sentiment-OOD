@@ -4,7 +4,12 @@
 
 import argparse
 import csv
+from datetime import datetime
+import json
+import math
 import random
+import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -19,7 +24,7 @@ from models.gpt2 import GPT2Model
 from optimizer import AdamW
 from tqdm import tqdm
 
-TQDM_DISABLE = False
+TQDM_DISABLE = not sys.stderr.isatty()
 
 
 # Fix the random seed.
@@ -221,24 +226,48 @@ def get_device(args):
 
 def make_loader(data, args, *, shuffle=False, labeled=True):
   dataset = (SentimentDataset if labeled else SentimentTestDataset)(data, args)
-  return DataLoader(dataset, shuffle=shuffle, batch_size=args.batch_size, collate_fn=dataset.collate_fn)
+  batch_size = args.batch_size if shuffle else args.eval_batch_size
+  return DataLoader(dataset, shuffle=shuffle, batch_size=batch_size, collate_fn=dataset.collate_fn)
 
 
-def save_model(model, optimizer, args):
+def save_model(model, optimizer, args, metrics):
   filepath = Path(args.output) / args.checkpoint
   filepath.parent.mkdir(parents=True, exist_ok=True)
+  temporary = filepath.with_suffix(filepath.suffix + '.tmp')
   torch.save({'model': model.state_dict(), 'optim': optimizer.state_dict(),
-              'args': vars(args)}, filepath)
-  print(f"Saved model to {filepath}")
+              'args': vars(args), 'epoch': metrics['epoch'], 'metrics': metrics}, temporary)
+  temporary.replace(filepath)
 
 
 def train(args):
+  output = Path(args.output)
+  output.mkdir(parents=True, exist_ok=True)
+  with (output / args.log).open('w', encoding='utf-8') as log_file, \
+       (output / args.metrics).open('w', encoding='utf-8', newline='') as metrics_file:
+    def log(message):
+      line = f"{datetime.now().isoformat(timespec='seconds')}  {message}"
+      print(line, flush=True)
+      print(line, file=log_file, flush=True)
+
+    log(json.dumps(vars(args), ensure_ascii=False, sort_keys=True))
+    try:
+      _train(args, log, metrics_file)
+    except Exception as error:
+      log(f"Training failed: {error!r}")
+      raise
+
+
+def _train(args, log, metrics_file):
   device = get_device(args)
   train_data, num_labels = load_data(args.train, 'train')
   if num_labels != args.num_labels:
     raise ValueError(f"Expected {args.num_labels} sentiment labels, got {num_labels}")
   train_dataloader = make_loader(train_data, args, shuffle=True)
+  train_eval = DataLoader(train_dataloader.dataset, batch_size=args.eval_batch_size,
+                          collate_fn=train_dataloader.collate_fn)
   dev_dataloader = make_loader(load_data(args.dev, 'valid'), args)
+  hardware = torch.cuda.get_device_name(device) if device.type == 'cuda' else str(device)
+  log(f"PyTorch {torch.__version__} | {hardware} | train={len(train_data)} dev={len(dev_dataloader.dataset)}")
 
   model = GPT2SentimentClassifier(args).to(device)
   optimizer = AdamW((p for p in model.parameters() if p.requires_grad),
@@ -247,8 +276,13 @@ def train(args):
   scaler = torch.amp.GradScaler('cuda', enabled=use_amp)
   accumulation = args.gradient_accumulation_steps
   best_dev_acc = -1.0
+  best_epoch = None
+  log(f"Fine-tuning {sum(p.numel() for p in model.parameters() if p.requires_grad):,} parameters, "
+      f"AMP={use_amp}, effective batch={args.batch_size * accumulation}")
 
   for epoch in range(args.epochs):
+    start = time.monotonic()
+    log(f"Epoch {epoch + 1}/{args.epochs} started")
     model.train()
     optimizer.zero_grad(set_to_none=True)
     batches = tqdm(train_dataloader, desc=f'train-{epoch}', disable=TQDM_DISABLE)
@@ -268,14 +302,31 @@ def train(args):
         scaler.step(optimizer)
         scaler.update()
         optimizer.zero_grad(set_to_none=True)
+      if (step + 1) % 100 == 0 or step + 1 == len(train_dataloader):
+        log(f"Epoch {epoch + 1} | batch {step + 1}/{len(train_dataloader)} | "
+            f"elapsed {time.monotonic() - start:.1f}s | AMP scale {scaler.get_scale():g}")
 
-    train_acc, train_f1, *_, train_loss = model_eval(train_dataloader, model, device)
+    # Evaluate both splits with dropout disabled at the same end-of-epoch weights.
+    train_acc, train_f1, *_, train_loss = model_eval(train_eval, model, device)
     dev_acc, dev_f1, *_, dev_loss = model_eval(dev_dataloader, model, device)
+    if not (math.isfinite(train_loss) and math.isfinite(dev_loss)):
+      raise FloatingPointError("Non-finite evaluation loss")
+    metrics = dict(epoch=epoch + 1, train_loss=train_loss, train_accuracy=float(train_acc),
+                   train_macro_f1=float(train_f1), dev_loss=dev_loss, dev_accuracy=float(dev_acc),
+                   dev_macro_f1=float(dev_f1), optimizer_steps=optimizer.state[model.classifier.weight]['step'])
+    if epoch == 0:
+      writer = csv.DictWriter(metrics_file, fieldnames=metrics.keys())
+      writer.writeheader()
+    writer.writerow(metrics)
+    metrics_file.flush()
+    log(f"Epoch {epoch + 1} | train loss {train_loss:.6f} accuracy {train_acc:.6f} macro-F1 {train_f1:.6f}"
+        f" | dev loss {dev_loss:.6f} accuracy {dev_acc:.6f} macro-F1 {dev_f1:.6f}")
     if dev_acc > best_dev_acc:
       best_dev_acc = dev_acc
-      save_model(model, optimizer, args)
-    print(f"Epoch {epoch + 1} | train loss {train_loss:.4f} accuracy {train_acc:.4f} macro-F1 {train_f1:.4f}"
-          f" | dev loss {dev_loss:.4f} accuracy {dev_acc:.4f} macro-F1 {dev_f1:.4f}")
+      best_epoch = epoch + 1
+      save_model(model, optimizer, args, metrics)
+      log(f"Saved best checkpoint {args.checkpoint} for epoch {best_epoch}")
+  log(f"Training complete | best epoch {best_epoch} | best dev accuracy {best_dev_acc:.6f}")
 
 
 @torch.no_grad()

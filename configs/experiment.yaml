@@ -6,6 +6,8 @@ paths:
   pretrained: pretrained/gpt2
   output: outputs/sst
   checkpoint: best.pt
+  log: train.log
+  metrics: metrics.csv
   dev_out: dev-predictions.csv
   test_out: test-predictions.csv
 
@@ -24,9 +26,10 @@ training:
   device: auto
   seed: 11711
   epochs: 5
-  batch_size: 1
-  gradient_accumulation_steps: 8
+  batch_size: 8
+  eval_batch_size: 64
+  gradient_accumulation_steps: 1
   learning_rate: 0.00002
   weight_decay: 0.01
   fp16: true
-  gradient_checkpointing: true
+  gradient_checkpointing: false

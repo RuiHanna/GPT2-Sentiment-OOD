@@ -21,10 +21,10 @@ def load_experiment(path=None):
     settings = yaml.safe_load(stream)
   args = SimpleNamespace(**settings['paths'], **settings['model'], **settings['training'])
   if (args.pooling, args.classifier, args.loss) != ('last_token', 'linear', 'ce') or args.use_rdrop:
-    raise ValueError("Stage 1 supports last_token pooling, linear classification and CE without R-Drop")
+    raise ValueError("The baseline uses last_token pooling, linear classification and CE without R-Drop")
   if args.fine_tune_mode not in ('last-linear-layer', 'full-model'):
     raise ValueError(f"Unknown fine_tune_mode: {args.fine_tune_mode}")
-  if min(args.batch_size, args.gradient_accumulation_steps, args.epochs, args.max_length) < 1:
+  if min(args.batch_size, args.eval_batch_size, args.gradient_accumulation_steps, args.epochs, args.max_length) < 1:
     raise ValueError("Batch size, accumulation steps, epochs and max_length must be positive")
   return args
 

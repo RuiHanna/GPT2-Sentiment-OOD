@@ -1,6 +1,6 @@
 # GPT-2 电影评论五级情感分类
 
-第一阶段基于 CS224N 起始代码实现 GPT-2 Small、AdamW 和 SST-5 线性分类头。
+项目基于 CS224N 起始代码实现 GPT-2 Small、AdamW 和 SST-5 线性分类头。
 分类模型取最后一个有效词元的隐藏状态，经过 Dropout 和线性层得到五类 logits。
 训练使用交叉熵。Attention Pooling、MLP、CORAL、R-Drop 和 AP-OOD 留到后续阶段。
 
@@ -51,8 +51,9 @@ python sanity_check.py
 
 ## SST-5 训练与预测
 
-通过检查后，用同一个入口分别执行训练和预测。训练仅使用训练集和验证集，
-每轮输出 Loss、Accuracy 和 Macro-F1，按验证集 Accuracy 保存最佳模型到 `outputs/sst/best.pt`。
+通过检查后，用同一个入口分别执行训练和预测。训练仅使用训练集和验证集。
+每轮结束后关闭 Dropout，在同一个模型上重新计算两个完整数据集的每样本平均交叉熵、
+Accuracy 和五类 Macro-F1。验证集 Accuracy 最高的轮次为最佳轮次，并列时保留最早的一轮。
 
 ```bash
 python classifier.py --config configs/experiment.yaml
@@ -60,8 +61,17 @@ python classifier.py --config configs/experiment.yaml --predict
 ```
 
 在 YAML 中将 `fine_tune_mode` 设为 `full-model` 可微调整个模型，设为 `last-linear-layer` 可冻结主干。
-FP16 只在 CUDA 上启用。预测命令使用已保存的最佳模型，输出验证集和测试集的制表符分隔文件。
+每次更新的有效批量为 `batch_size × gradient_accumulation_steps`，评估使用单独的 `eval_batch_size`。
+FP16 只在 CUDA 训练时启用。预测命令使用已保存的最佳模型，输出验证集和测试集的制表符分隔文件。
 当前模型只输出 0–4，不做分布外拒识。
+
+训练输出保存在 `paths.output` 指定的本地目录。再次训练前请更改输出目录以保留之前的实验。
+
+| 默认文件 | 内容 |
+| --- | --- |
+| `outputs/sst/best.pt` | 自实现 GPT-2 主干、线性分类头、优化器状态、配置、最佳轮次及其指标 |
+| `outputs/sst/train.log` | 训练配置、设备、批次进度、混合精度缩放系数、每轮指标和保存记录 |
+| `outputs/sst/metrics.csv` | 每轮训练集和验证集的三项指标，以及累计完成的优化器更新次数 |
 
 调用 `model(input_ids, attention_mask, return_features=True)` 可同时获得 `logits`、
 `last_hidden_state`（批量大小 × 序列长度 × 隐藏维度）和 `last_token`。

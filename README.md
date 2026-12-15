@@ -1,8 +1,37 @@
-# GPT-2 电影评论五级情感分类
+# GPT-2 电影评论五级情感分类 · SST-5 Baseline + Attention Pooling + MLP Head
 
 项目基于 CS224N 起始代码实现 GPT-2 Small、AdamW 和 SST-5 情感分类。
 模型可选择最后一个有效词元或独立的注意力池化层，再通过线性或 MLP 分类头得到五类 logits。
-当前实验使用交叉熵。CORAL、R-Drop 和 AP-OOD 留到后续阶段。
+默认配置使用 Attention Pooling、MLP 分类头和五类交叉熵。CORAL、R-Drop 和 AP-OOD 留到后续阶段。
+
+## 三组 SST-5 实验结果
+
+三组实验分别从同一份 GPT-2 Small 预训练权重开始，全量微调 5 轮。
+每组按验证集 Accuracy 选择最佳轮次，训练集和验证集指标均来自该轮的同一个检查点。
+测试集未参与训练和选模。
+
+| 模型 | 最佳轮次 | 数据集 | 正确数 / 样本数 | 平均交叉熵 | Accuracy | Macro-F1 |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| Baseline | 2 | 训练集 | 5,356 / 8,544 | 0.9154 | 62.69% | 0.6111 |
+| Attention Pooling + Linear | 5 | 训练集 | 6,844 / 8,544 | 0.5046 | 80.10% | 0.7943 |
+| Attention Pooling + MLP | 3 | 训练集 | 5,783 / 8,544 | 0.7757 | 67.68% | 0.6323 |
+| Baseline | 2 | 验证集 | 559 / 1,101 | 1.1402 | 50.77% | **0.4907** |
+| Attention Pooling + Linear | 5 | 验证集 | 572 / 1,101 | 1.3447 | 51.95% | 0.4895 |
+| Attention Pooling + MLP | 3 | 验证集 | 577 / 1,101 | 1.1731 | **52.41%** | 0.4702 |
+
+复核时重新加载了三个最佳检查点，逐条比对了 1,101 条验证集预测。以下差值按未舍入的指标计算。
+
+- **加入 Attention Pooling** 后，线性分类头纠正了 Baseline 的 120 条错误，也将原本正确的 107 条判错。
+  净多答对 13 条，Accuracy 提升 1.18 个百分点，Macro-F1 下降 0.0012，平均交叉熵上升 0.2045。
+- **保留 Attention Pooling，换用 MLP** 后，模型纠正了上一组的 118 条错误，也将原本正确的 113 条判错。
+  净多答对 5 条，Accuracy 提升 0.45 个百分点，Macro-F1 下降 0.0193，平均交叉熵降低 0.1717。
+
+按上述选模规则，MLP 组的验证集 Accuracy 最高，Baseline 的验证集 Macro-F1 最高。
+这次对照只使用了一个随机种子。
+
+三组使用相同的[训练设置](configs/experiment.yaml)。随机种子为 11711，最大序列长度为 128，
+分类头 Dropout 为 0.3。AdamW 学习率为 2e-5，权重衰减为 0.01。
+训练每批 8 条，梯度累积 1 步，评估每批 64 条。使用 CUDA 和 FP16，关闭梯度检查点。
 
 ## 环境和文件
 
@@ -46,54 +75,74 @@ python sanity_check.py
 ```
 
 前两项无需下载权重。单元测试使用随机初始化的小模型和合成文本，检查因果遮罩、填充、
-参数映射、池化权重、反向传播、冻结主干、梯度累积、输出保护和预测。最后一项使用本地 GPT-2 Small，
+参数映射、池化权重、MLP 结构与梯度、反向传播、冻结主干、梯度累积、输出保护和预测。最后一项使用本地 GPT-2 Small，
 将有效词元的隐藏状态与 Transformers 的参考实现比较。
 
 ## SST-5 训练与预测
 
-在同一份 YAML 中选择池化方式、分类头和独立输出目录。每次对照实验仅改变一个模型组件。
+在 `configs/experiment.yaml` 中设置池化方式、分类头和各自的输出目录。每次对照只改一个模型组件。
 
-| 方案 | `model.pooling` | `model.classifier` | 本次实验目录 |
+| 方案 | `model.pooling` | `model.classifier` | `paths.output` |
 | --- | --- | --- | --- |
 | Baseline | `last_token` | `linear` | `outputs/sst` |
-| Attention Pooling | `attention` | `linear` | `outputs/sst_attention` |
+| Attention Pooling + Linear | `attention` | `linear` | `outputs/sst_attention` |
 | Attention Pooling + MLP | `attention` | `mlp` | `outputs/sst_attention_mlp` |
 
-三组实验均从同一份预训练权重开始。注意力池化使用独立的可学习向量对最终隐藏层的每个词元打分，
+[注意力池化层](modules/attention_pooling.py)使用独立的可学习向量对最终隐藏层的每个词元打分，
 屏蔽填充位置后通过 Softmax 归一化，再对有效词元加权求和。向量初始化为零，因此初始表示为
 所有有效词元的均值。GPT-2 Small 的分类分支由此增加 768 个参数，与后续 OOD 分支不共享池化参数。
 
 两个分类头都在池化后应用一次 `model.dropout`。线性头直接输出五类分数。
 MLP 头先将 768 维向量映射到 `model.mlp_hidden_size` 指定的正整数宽度，再经过 GELU 和输出层。
-本次宽度为 256，Dropout 为 0.3。切回 `linear` 时会忽略隐藏层宽度，旧配置仍可直接使用。
+本次 MLP 结构为 `Linear(768, 256) → GELU → Linear(256, 5)`，共 198,149 个参数。
+切回 `linear` 时会忽略隐藏层宽度，旧配置仍可直接使用。
 
-通过检查后，用同一个入口分别执行训练和预测。训练仅使用训练集和验证集。
+**开始新训练前，请检查 `paths.output`。** 如果目录中已有同名模型、训练日志或指标文件，
+训练入口会在写入前停止。为新实验指定一个空目录即可保留已有结果。
+
+训练仅使用训练集和验证集。
 每轮结束后关闭 Dropout，在同一个模型上重新计算两个完整数据集的每样本平均交叉熵、
 Accuracy 和五类 Macro-F1。验证集 Accuracy 最高的轮次为最佳轮次，并列时保留最早的一轮。
 
 ```bash
 python classifier.py --config configs/experiment.yaml
+```
+
+要导出预测，请确保 `paths.output` 指向已有检查点的目录，并准备好 `paths.test` 指定的文件。
+`model.max_length`、`model.pooling`、`model.classifier` 必须与训练时一致。
+使用 MLP 时还需匹配 `model.mlp_hidden_size`。
+
+```bash
 python classifier.py --config configs/experiment.yaml --predict
 ```
 
-在 YAML 中将 `fine_tune_mode` 设为 `full-model` 可微调整个模型，设为 `last-linear-layer` 可冻结主干。
+在 YAML 中将 `model.fine_tune_mode` 设为 `full-model` 可微调整个模型，设为 `last-linear-layer` 可冻结主干。
 每次更新的有效批量为 `batch_size × gradient_accumulation_steps`，评估使用单独的 `eval_batch_size`。
 FP16 只在 CUDA 训练时启用。预测命令使用已保存的最佳模型，输出验证集和测试集的制表符分隔文件。
 当前模型只输出 0–4，不做分布外拒识。
 
-训练输出保存在 `paths.output` 指定的本地目录。如果其中已有模型、训练日志或指标文件，训练入口会停止，
-请为新实验选择新目录。对已保存模型运行预测时，使用与其对应的配置快照，例如
-`python classifier.py --config outputs/sst/experiment.yaml --predict`。
+训练入口将以下文件保存到 `paths.output` 指定的本地目录。
 
 | 实验目录下的文件 | 内容 |
 | --- | --- |
-| `best.pt` | GPT-2 主干、所用池化层和分类头、优化器状态、配置、最佳轮次及其指标 |
+| `best.pt` | GPT-2 主干、所用池化层、分类头、优化器状态、配置、最佳轮次及其指标 |
 | `train.log` | 训练配置、设备、批次进度、混合精度缩放系数、每轮指标和保存记录 |
 | `metrics.csv` | 每轮训练集和验证集的三项指标，以及累计完成的优化器更新次数 |
 
-调用 `model(input_ids, attention_mask, return_features=True)` 可同时获得 `logits`、
-`last_hidden_state`（批量大小 × 序列长度 × 隐藏维度）和 `last_token`。
-后续 OOD 模块可直接使用完整特征和原始 `attention_mask`。
+## 逐词元特征接口
+
+默认前向传播返回五类 logits。两种池化方式和两种分类头都支持 `return_features=True`，
+一次前向传播即可获得池化前的完整词元表示和分类结果。
+
+```python
+features = model(input_ids, attention_mask, return_features=True)
+logits = features["logits"]                     # [batch, 5]
+tokens = features["last_hidden_state"]          # [batch, length, 768]
+last_token = features["last_token"]             # [batch, 768]
+```
+
+后续 AP-OOD 分支可将 `tokens` 和原始 `attention_mask` 传给独立的池化层，
+忽略掩码为 0 的填充位置。情感分类分支的池化参数由 `model.pooling` 单独持有。
 
 ## Original CS 224N Default Final Project: Build GPT-2
 

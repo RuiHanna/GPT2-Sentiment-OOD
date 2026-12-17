@@ -5,6 +5,7 @@
 import argparse
 import csv
 from datetime import datetime
+import hashlib
 import json
 import math
 import random
@@ -19,10 +20,11 @@ from torch.utils.data import Dataset, DataLoader
 from transformers import GPT2Tokenizer
 from sklearn.metrics import f1_score, accuracy_score, mean_absolute_error
 
-from config import load_experiment
+from config import ROUTING_DEFAULTS, load_experiment
 from models.gpt2 import GPT2Model
 from modules.attention_pooling import AttentionPooling
 from modules.coral import CoralHead, coral_decode, coral_loss
+from modules.heinsen_routing import HeinsenRouting
 from modules.rdrop import symmetric_kl
 from optimizer import AdamW
 from tqdm import tqdm
@@ -42,7 +44,7 @@ def seed_everything(seed):
 
 
 class GPT2SentimentClassifier(torch.nn.Module):
-  """Classify the last valid token or an attention-weighted GPT-2 representation."""
+  """Classify pooled GPT-2 token features."""
 
   def __init__(self, config):
     super().__init__()
@@ -70,7 +72,13 @@ class GPT2SentimentClassifier(torch.nn.Module):
           )
         else:
           self.classifier = output_head(hidden_size, self.num_labels)
-    self.pooling = AttentionPooling(hidden_size) if config.pooling == 'attention' else None
+    self.pooling = None
+    if config.pooling == 'attention':
+      self.pooling = AttentionPooling(hidden_size)
+    elif config.pooling == 'heinsen':
+      with torch.random.fork_rng(devices=[]):
+        self.pooling = HeinsenRouting(hidden_size, config.routing_num_capsules,
+                                      config.routing_dim, config.routing_iterations)
     self.train()
 
   def train(self, mode=True):
@@ -115,8 +123,10 @@ class SentimentDataset(Dataset):
     return self.dataset[idx]
 
   def tokenize(self, sents):
-    encoding = self.tokenizer(sents, return_tensors='pt', padding=True,
-                              truncation=True, max_length=self.p.max_length)
+    # Represent an empty input with EOS so that GPT-2 still has a valid token.
+    encoding = self.tokenizer([sent or self.tokenizer.eos_token for sent in sents],
+                              return_tensors='pt', padding=True, truncation=True,
+                              max_length=self.p.max_length)
     return encoding['input_ids'], encoding['attention_mask']
 
   def pad_data(self, data):
@@ -170,8 +180,14 @@ def load_data(filename, flag='train'):
   num_labels = {}
   data = []
   if flag == 'test':
-    with open(filename, encoding='utf-8', newline='') as fp:
-      for record in csv.DictReader(fp, delimiter='\t'):
+    with open(filename, encoding='utf-8-sig', newline='') as fp:
+      header = fp.readline()
+      fp.seek(0)
+      delimiter = '\t' if '\t' in header else ','
+      reader = csv.DictReader(fp, delimiter=delimiter)
+      if not {'id', 'sentence'}.issubset(reader.fieldnames or []):
+        raise ValueError(f'{filename} must contain id and sentence columns')
+      for record in reader:
         sent = record['sentence'].lower().strip()
         sent_id = record['id'].strip()
         data.append((sent, sent_id))
@@ -194,7 +210,7 @@ def load_data(filename, flag='train'):
 
 # Evaluate the model on dev examples.
 @torch.no_grad()
-def model_eval(dataloader, model, device):
+def model_eval(dataloader, model, device, detector=None, threshold=None):
   model.eval()  # Switch to eval model, will turn off randomness like dropout.
   total_loss = 0.0
   y_true = []
@@ -208,9 +224,9 @@ def model_eval(dataloader, model, device):
     b_ids = b_ids.to(device)
     b_mask = b_mask.to(device)
 
-    logits = model(b_ids, b_mask)
+    logits, predictions = predict_batch(model, b_ids, b_mask, detector, threshold)
     total_loss += model.compute_loss(logits, b_labels.to(device), reduction='sum').item()
-    preds = model.decode(logits).cpu().tolist()
+    preds = predictions.cpu().tolist()
 
     b_labels = b_labels.flatten()
     y_true.extend(b_labels.tolist())
@@ -226,7 +242,7 @@ def model_eval(dataloader, model, device):
 
 # Evaluate the model on test examples.
 @torch.no_grad()
-def model_test_eval(dataloader, model, device):
+def model_test_eval(dataloader, model, device, detector=None, threshold=None):
   model.eval()  # Switch to eval model, will turn off randomness like dropout.
   y_pred = []
   sents = []
@@ -238,8 +254,8 @@ def model_test_eval(dataloader, model, device):
     b_ids = b_ids.to(device)
     b_mask = b_mask.to(device)
 
-    logits = model(b_ids, b_mask)
-    preds = model.decode(logits).cpu().tolist()
+    _, predictions = predict_batch(model, b_ids, b_mask, detector, threshold)
+    preds = predictions.cpu().tolist()
 
     y_pred.extend(preds)
     sents.extend(b_sents)
@@ -248,17 +264,29 @@ def model_test_eval(dataloader, model, device):
   return y_pred, sents, sent_ids
 
 
+def predict_batch(model, ids, mask, detector, threshold):
+  if detector is None:
+    logits = model(ids, mask)
+    return logits, model.decode(logits)
+  features = model(ids, mask, return_features=True)
+  logits = features['logits']
+  scores = detector(features['last_hidden_state'], mask)
+  rejected = (scores > threshold) | ~torch.isfinite(scores)
+  return logits, model.decode(logits).masked_fill(rejected, -1)
+
+
 def get_device(args):
   if args.device == 'auto':
     return torch.device('cuda' if torch.cuda.is_available() else 'cpu')
   return torch.device(args.device)
 
 
-def make_loader(data, args, *, shuffle=False, labeled=True):
+def make_loader(data, args, *, shuffle=False, labeled=True, batch_size=None):
   if labeled and any(not 0 <= label < args.num_labels for _, label, _ in data):
     raise ValueError(f"Sentiment labels must be between 0 and {args.num_labels - 1}")
   dataset = (SentimentDataset if labeled else SentimentTestDataset)(data, args)
-  batch_size = args.batch_size if shuffle else args.eval_batch_size
+  if batch_size is None:
+    batch_size = args.batch_size if shuffle else args.eval_batch_size
   return DataLoader(dataset, shuffle=shuffle, batch_size=batch_size, collate_fn=dataset.collate_fn)
 
 
@@ -285,19 +313,27 @@ def training_loss(model, ids, mask, labels, args):
 
 
 def train(args):
+  from training_curves import CURVES
+
+  if args.ap_ood['enabled']:
+    raise ValueError('Set ap_ood.enabled=false for SST-5 training. Use --fit-ood to train the detector.')
   output = Path(args.output)
   output.mkdir(parents=True, exist_ok=True)
-  for name in (args.checkpoint, args.log, args.metrics):
+  for name in (args.checkpoint, args.log, args.metrics, 'run_config.json',
+               *(f'{metric}_curve.png' for metric in CURVES)):
     if (output / name).exists():
       raise FileExistsError(f"Existing run at {output / name}. Choose a new paths.output in the YAML.")
-  with (output / args.log).open('w', encoding='utf-8') as log_file, \
-       (output / args.metrics).open('w', encoding='utf-8', newline='') as metrics_file:
+  with (output / args.log).open('x', encoding='utf-8') as log_file, \
+       (output / args.metrics).open('x', encoding='utf-8', newline='') as metrics_file:
     def log(message):
       line = f"{datetime.now().isoformat(timespec='seconds')}  {message}"
       print(line, flush=True)
       print(line, file=log_file, flush=True)
 
-    log(json.dumps(vars(args), ensure_ascii=False, sort_keys=True))
+    config_json = json.dumps(vars(args), ensure_ascii=False, sort_keys=True)
+    with (output / 'run_config.json').open('x', encoding='utf-8') as config_file:
+      print(json.dumps(vars(args), ensure_ascii=False, indent=2), file=config_file)
+    log(config_json)
     try:
       _train(args, log, metrics_file)
     except Exception as error:
@@ -306,6 +342,8 @@ def train(args):
 
 
 def _train(args, log, metrics_file):
+  from training_curves import update_curves
+
   device = get_device(args)
   train_data, num_labels = load_data(args.train, 'train')
   if num_labels != args.num_labels:
@@ -325,11 +363,14 @@ def _train(args, log, metrics_file):
   accumulation = args.gradient_accumulation_steps
   best_dev_acc = -1.0
   best_epoch = None
+  history = []
   log(f"Fine-tuning {sum(p.numel() for p in model.parameters() if p.requires_grad):,} parameters, "
       f"AMP={use_amp}, effective batch={args.batch_size * accumulation}")
 
   for epoch in range(args.epochs):
     start = time.monotonic()
+    if device.type == 'cuda':
+      torch.cuda.reset_peak_memory_stats(device)
     log(f"Epoch {epoch + 1}/{args.epochs} started")
     model.train()
     if args.use_rdrop:
@@ -368,7 +409,10 @@ def _train(args, log, metrics_file):
                    dev_macro_f1=float(dev_f1),
                    train_mae=float(mean_absolute_error(train_true, train_pred)),
                    dev_mae=float(mean_absolute_error(dev_true, dev_pred)),
-                   optimizer_steps=optimizer.state[next(model.classifier.parameters())]['step'])
+                   optimizer_steps=optimizer.state[next(model.classifier.parameters())].get('step', 0),
+                   learning_rate=optimizer.param_groups[0]['lr'], epoch_seconds=time.monotonic() - start,
+                   peak_gpu_memory_mib=(torch.cuda.max_memory_allocated(device) / 2**20
+                                        if device.type == 'cuda' else None))
     if args.use_rdrop:
       # These averages include dropout and evolving weights, unlike train_loss.
       task_mean, kl_mean = (component_sums / len(train_data)).tolist()
@@ -392,7 +436,82 @@ def _train(args, log, metrics_file):
       best_epoch = epoch + 1
       save_model(model, optimizer, args, metrics)
       log(f"Saved best checkpoint {args.checkpoint} for epoch {best_epoch}")
+    history.append(metrics)
+    update_curves(Path(args.output), history)
   log(f"Training complete | best epoch {best_epoch} | best dev accuracy {best_dev_acc:.6f}")
+
+
+def load_sentiment_checkpoint(args, device):
+  saved = torch.load(Path(args.output) / args.checkpoint, map_location='cpu', weights_only=True)
+  fields = ['num_labels', 'loss', 'max_length', 'pooling', 'classifier']
+  if args.classifier == 'mlp':
+    fields.append('mlp_hidden_size')
+  if args.pooling == 'heinsen':
+    fields.extend(ROUTING_DEFAULTS)
+  if 'model_size' in saved['args']:
+    fields.append('model_size')
+  for field in fields:
+    if getattr(args, field) != saved['args'].get(field):
+      raise ValueError(f'Use the same model setting for {field} as in the sentiment checkpoint')
+  model = GPT2SentimentClassifier(args)
+  model.load_state_dict(saved['model'])
+  del saved
+  return model.to(device).eval()
+
+
+def sentiment_digest(args):
+  with (Path(args.output) / args.checkpoint).open('rb') as stream:
+    return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def fit_ood(args):
+  from ood import calibrate_detector, load_aux_data, make_detector, train_detector
+
+  options = args.ap_ood
+  if not options['enabled']:
+    raise ValueError('Set ap_ood.enabled=true before running --fit-ood')
+  test_path = Path(args.test).resolve()
+  if test_path in (Path(filename).resolve() for filename in (args.train, args.dev, *options['aux_train'])):
+    raise ValueError('The test file cannot be used to train or calibrate AP-OOD')
+  if {Path(args.train).resolve(), Path(args.dev).resolve()} & {
+      Path(filename).resolve() for filename in options['aux_train']}:
+    raise ValueError('AUX training files must be separate from SST train and dev')
+  batch_size = options['batch_size']
+  train_data, _ = load_data(args.train, 'train')
+  dev_data = load_data(args.dev, 'valid')
+  if len(train_data) < 2 or not dev_data:
+    raise ValueError('AP-OOD requires at least two training examples and a nonempty dev set')
+  id_loader = make_loader(train_data, args, shuffle=True, batch_size=batch_size)
+  dev_loader = make_loader(dev_data, args, batch_size=batch_size)
+  aux_loader = None
+  if options['aux_train'] and options['aux_weight']:
+    aux_data = load_aux_data(options['aux_train'])
+    aux_loader = make_loader(aux_data, args, batch_size=batch_size, shuffle=True, labeled=False)
+
+  device = get_device(args)
+  model = load_sentiment_checkpoint(args, device).requires_grad_(False)
+  detector = make_detector(model, options, device)
+  digest = sentiment_digest(args)
+  output = Path(args.output) / options['output']
+  output.mkdir(parents=True, exist_ok=False)
+  (output / 'run_config.json').write_text(json.dumps(vars(args), ensure_ascii=False, indent=2) + '\n',
+                                          encoding='utf-8')
+  with (output / 'training.csv').open('x', encoding='utf-8', newline='') as metrics_file:
+    writer = csv.writer(metrics_file)
+    writer.writerow(['epoch', 'train_objective'])
+    for epoch, objective in train_detector(detector, model.gpt, id_loader, aux_loader, options, device):
+      writer.writerow([epoch, objective])
+      metrics_file.flush()
+      print(f'AP-OOD epoch {epoch}/{options["epochs"]} | train objective {objective:.6f}', flush=True)
+
+  id_reference_loader = DataLoader(id_loader.dataset, batch_size=batch_size, collate_fn=id_loader.collate_fn)
+  threshold, accepted = calibrate_detector(detector, model.gpt, id_reference_loader,
+                                           dev_loader, options, device)
+  temporary = output / 'detector.pt.tmp'
+  torch.save(dict(detector=detector.state_dict(), options=options, threshold=threshold,
+                  sentiment_sha256=digest), temporary)
+  temporary.replace(output / 'detector.pt')
+  print(f'AP-OOD threshold {threshold:.6g} | dev ID accepted {accepted}/{len(dev_data)} | saved {output}')
 
 
 @torch.no_grad()
@@ -400,26 +519,22 @@ def test(args):
   """Only run predictions when explicitly requested, using the best local checkpoint."""
   device = get_device(args)
   output_dir = Path(args.output)
-  saved = torch.load(output_dir / args.checkpoint, map_location='cpu', weights_only=True)
-  if args.loss != saved['args']['loss']:
-    raise ValueError("Use the same loss and decoding rule for prediction as for training")
-  if args.max_length != saved['args']['max_length']:
-    raise ValueError("Use the same max_length for prediction as for training")
-  if args.pooling != saved['args']['pooling']:
-    raise ValueError("Use the same pooling mode for prediction as for training")
-  if args.classifier != saved['args']['classifier'] or (
-      args.classifier == 'mlp' and args.mlp_hidden_size != saved['args']['mlp_hidden_size']):
-    raise ValueError("Use the same classifier type and hidden size for prediction as for training")
-  model = GPT2SentimentClassifier(args)
-  model.load_state_dict(saved['model'])
-  del saved
-  model.to(device)
+  model = load_sentiment_checkpoint(args, device)
+  detector = threshold = None
+  if args.ap_ood['enabled']:
+    from ood import load_detector
+
+    output_dir = output_dir / args.ap_ood['output']
+    detector, threshold = load_detector(output_dir, model, args.ap_ood, sentiment_digest(args), device)
 
   dev_loader = make_loader(load_data(args.dev, 'valid'), args)
-  dev_acc, dev_f1, dev_pred, _, _, dev_ids, dev_loss = model_eval(dev_loader, model, device)
+  dev_acc, dev_f1, dev_pred, _, _, dev_ids, dev_loss = model_eval(dev_loader, model, device,
+                                                               detector, threshold)
   print(f"Dev loss {dev_loss:.4f} accuracy {dev_acc:.4f} macro-F1 {dev_f1:.4f}")
+  if detector is not None:
+    print(f'Dev ID rejected: {dev_pred.count(-1)}/{len(dev_pred)} at threshold {threshold:.6g}')
   test_loader = make_loader(load_data(args.test, 'test'), args, labeled=False)
-  test_pred, _, test_ids = model_test_eval(test_loader, model, device)
+  test_pred, _, test_ids = model_test_eval(test_loader, model, device, detector, threshold)
   for filename, sent_ids, predictions in ((args.dev_out, dev_ids, dev_pred),
                                           (args.test_out, test_ids, test_pred)):
     with (output_dir / filename).open('w', encoding='utf-8', newline='') as stream:
@@ -431,10 +546,13 @@ def test(args):
 def get_args():
   parser = argparse.ArgumentParser()
   parser.add_argument('--config', help='Path to the experiment YAML')
-  parser.add_argument('--predict', action='store_true', help='Predict using the saved checkpoint')
+  mode = parser.add_mutually_exclusive_group()
+  mode.add_argument('--predict', action='store_true', help='Predict using the saved checkpoint')
+  mode.add_argument('--fit-ood', action='store_true', help='Fit AP-OOD on a saved sentiment checkpoint')
   cli = parser.parse_args()
   args = load_experiment(cli.config)
   args.predict = cli.predict
+  args.fit_ood = cli.fit_ood
   return args
 
 
@@ -443,5 +561,7 @@ if __name__ == "__main__":
   seed_everything(args.seed)
   if args.predict:
     test(args)
+  elif args.fit_ood:
+    fit_ood(args)
   else:
     train(args)

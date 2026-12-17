@@ -3,8 +3,12 @@ paths:
   train: data/ids-sst-train.csv
   dev: data/ids-sst-dev.csv
   test: data/ids-sst-test-student.csv
-  pretrained: pretrained/gpt2
-  output: outputs/sst_attention_mlp_coral_rdrop
+  pretrained_by_size:
+    small: pretrained/gpt2
+    medium: pretrained/gpt2-medium
+    large: pretrained/gpt2-large
+    xl: pretrained/gpt2-xl
+  output: outputs/sst_small_attention_mlp_ce
   checkpoint: best.pt
   log: train.log
   metrics: metrics.csv
@@ -12,25 +16,43 @@ paths:
   test_out: test-predictions.csv
 
 model:
+  size: small
   num_labels: 5
   fine_tune_mode: full-model
   max_length: 128
   dropout: 0.3
-  pooling: attention
+  pooling: attention  # last_token, attention, heinsen
+  routing_iterations: 2
+  routing_num_capsules: 8
+  routing_dim: 64
   classifier: mlp
   mlp_hidden_size: 256
-  loss: coral
-  use_rdrop: true
+  loss: ce
+  use_rdrop: false
   rdrop_alpha: 1.0
 
 training:
   device: auto
   seed: 11711
   epochs: 5
-  batch_size: 8
-  eval_batch_size: 64
-  gradient_accumulation_steps: 1
+  batch_size: 2
+  eval_batch_size: 16
+  gradient_accumulation_steps: 4
   learning_rate: 0.00002
   weight_decay: 0.01
   fp16: true
-  gradient_checkpointing: false
+  gradient_checkpointing: true
+
+ap_ood:
+  enabled: false
+  output: ap-ood  # Relative to paths.output.
+  aux_train: []  # Training-only .csv/.tsv with a sentence column, or .txt with one sentence per line.
+  epochs: 5
+  batch_size: 16  # Per ID or AUX batch.
+  learning_rate: 0.001
+  num_heads: 32
+  num_queries: 2
+  beta: 1.0
+  aux_weight: 1.0
+  id_acceptance: 0.95
+  threshold: null  # Calibrate on SST-5 dev when null.

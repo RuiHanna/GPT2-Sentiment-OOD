@@ -1,9 +1,9 @@
 # GPT-2 电影评论五级情感分类 · SST-5
 
-项目基于 CS224N 起始代码实现 GPT-2 Small、AdamW 和 SST-5 情感分类。
-当前默认配置为 **Attention Pooling + MLP Head + CORAL + R-Drop**。
+项目基于 CS224N 起始代码实现 GPT-2、AdamW 和 SST-5 情感分类。
+当前默认配置为 **GPT-2 Small + Attention Pooling + MLP Head + 交叉熵（CE）**。
 五组实验共用 [configs/experiment.yaml](configs/experiment.yaml) 和同一个训练入口。
-模型保留逐词元特征接口，供后续 AP-OOD 使用。
+Heinsen Routing 和 AP-OOD 可在配置中开启。
 
 ## 五组 SST-5 实验结果
 
@@ -49,7 +49,7 @@ MAE 表示预测等级与真实等级的平均绝对差，越小越好。前三�
 在这次单随机种子实验中，Attention Pooling + MLP + CE 的验证集 Accuracy 最高、MAE 最低，Baseline 的 Macro-F1 最高。
 R-Drop 的实验结果仅对应本次 CORAL 配置和权重系数 1.0。
 
-五组使用相同的[训练设置](configs/experiment.yaml)。随机种子为 11711，最大序列长度为 128，
+表中五组使用同一套训练参数。随机种子为 11711，最大序列长度为 128，
 分类头 Dropout 为 0.3。AdamW 学习率为 2e-5，权重衰减为 0.01。
 训练每批 8 条，梯度累积 1 步，评估每批 64 条。使用 CUDA 和 FP16，关闭梯度检查点。
 
@@ -86,6 +86,16 @@ SST 文件沿用课程的 UTF-8 TSV 格式。训练集和验证集需要 `id`、
 同格式的 `pytorch_model.bin` 也可使用。程序从权重配置读取模型尺寸，把合并的 Q、K、V
 拆开并转置各投影矩阵。前向计算由本仓库的 GPT-2 完成。预训练文件和训练输出应留在本地。
 
+如果本地已有 `docs/gpt2.zip`，可以在 PowerShell 中解压到配置所用的目录。
+
+```powershell
+New-Item -ItemType Directory -Force pretrained | Out-Null
+Expand-Archive -LiteralPath docs/gpt2.zip -DestinationPath pretrained
+```
+
+切换 `model.size` 可选择 `small`、`medium`、`large` 或 `xl`。把对应尺寸的权重、`config.json` 和分词文件
+放到 `paths.pretrained_by_size` 下该尺寸对应的目录。已有 YAML 可以继续使用单一的 `paths.pretrained`。
+
 ## 实现检查
 
 ```bash
@@ -113,7 +123,12 @@ python sanity_check.py
 
 [注意力池化层](modules/attention_pooling.py)使用独立的可学习向量对最终隐藏层的每个词元打分，
 屏蔽填充位置后通过 Softmax 归一化，再对有效词元加权求和。向量初始化为零，因此初始表示为
-所有有效词元的均值。GPT-2 Small 的分类分支由此增加 768 个参数，与后续 OOD 分支不共享池化参数。
+所有有效词元的均值。GPT-2 Small 的分类分支由此增加 768 个参数。
+
+将 `model.pooling` 改为 `heinsen` 即可使用 [Heinsen Routing](https://arxiv.org/abs/2211.11754)。本项目按论文的
+Algorithm 1 使用共享词元变换、带填充掩码的迭代路由，并把输出胶囊投影回 GPT-2 隐层宽度。
+`routing_iterations`、`routing_num_capsules` 和 `routing_dim` 分别控制迭代次数、胶囊个数与每个胶囊的宽度。
+池化后的向量仍可搭配线性或 MLP 分类头、CE 或 CORAL，并支持 R-Drop。
 
 两个分类头都在池化后应用一次 `model.dropout`。线性头直接使用池化后的向量。
 MLP 头先将 768 维向量映射到 `model.mlp_hidden_size` 指定的正整数宽度，再经过 GELU 和输出层。
@@ -158,6 +173,10 @@ MLP 头先将 768 维向量映射到 `model.mlp_hidden_size` 指定的正整数�
 **开始新训练前，请检查 `paths.output`。** 如果目录中已有同名模型、训练日志或指标文件，
 训练入口会在写入前停止。为新实验指定一个空目录即可保留已有结果。
 
+默认设置做五轮全量微调，每批 2 条、累积 4 步，评估每批 16 条，启用梯度检查点和 CUDA FP16。
+`training.seed` 默认取 `11711`，运行入口设置 Python、NumPy 和 PyTorch 的随机种子。
+若沿用现有 Python 环境，先运行 `python -m pip install "matplotlib>=3.8"` 以生成曲线。
+
 训练仅使用训练集和验证集。
 每轮结束后关闭 Dropout，在同一个模型上重新计算两个完整数据集的平均损失、
 Accuracy、五类 Macro-F1 和 MAE。
@@ -167,8 +186,7 @@ python classifier.py --config configs/experiment.yaml
 ```
 
 要导出预测，请确保 `paths.output` 指向已有检查点的目录，并准备好 `paths.test` 指定的文件。
-`model.max_length`、`model.pooling`、`model.classifier` 和 `model.loss` 必须与训练时一致。
-使用 MLP 时还需匹配 `model.mlp_hidden_size`。
+模型尺寸、最大长度、池化、分类头和损失配置需匹配检查点。使用 MLP 或 Heinsen 时也需匹配对应参数。
 
 ```bash
 python classifier.py --config configs/experiment.yaml --predict
@@ -177,7 +195,6 @@ python classifier.py --config configs/experiment.yaml --predict
 在 YAML 中将 `model.fine_tune_mode` 设为 `full-model` 可微调整个模型，设为 `last-linear-layer` 可冻结主干。
 每次更新的有效批量为 `batch_size × gradient_accumulation_steps`，评估使用单独的 `eval_batch_size`。
 FP16 只在 CUDA 训练时启用。预测命令使用已保存的最佳模型，输出验证集和测试集的制表符分隔文件。
-当前模型只输出 0–4，不做分布外拒识。
 
 训练入口将以下文件保存到 `paths.output` 指定的本地目录。
 
@@ -185,7 +202,9 @@ FP16 只在 CUDA 训练时启用。预测命令使用已保存的最佳模型，
 | --- | --- |
 | `best.pt` | GPT-2 主干、所用池化层、分类头、优化器状态、配置、最佳轮次及其指标 |
 | `train.log` | 训练配置、设备、批次进度、混合精度缩放系数、每轮指标和保存记录 |
-| `metrics.csv` | 每轮训练集和验证集的 Loss、Accuracy、Macro-F1、MAE，以及累计完成的优化器更新次数。启用 R-Drop 时另记三项训练过程指标 |
+| `metrics.csv` | 每轮训练和验证的 Loss、Accuracy、Macro-F1、MAE，以及学习率、耗时、GPU 峰值显存与更新次数。启用 R-Drop 时另记三项训练过程指标 |
+| `loss_curve.png` / `accuracy_curve.png` | 每轮重新绘制训练集和验证集曲线 |
+| `run_config.json` | 本次实际使用的配置，包含解析后的权重路径和随机种子 |
 
 ## 逐词元特征接口
 
@@ -196,12 +215,30 @@ FP16 只在 CUDA 训练时启用。预测命令使用已保存的最佳模型，
 features = model(input_ids, attention_mask, return_features=True)
 logits = features["logits"]               # CORAL [batch, 4]，CE [batch, 5]
 predictions = model.decode(logits)        # [batch]，每项为 0–4
-tokens = features["last_hidden_state"]    # [batch, length, 768]
-last_token = features["last_token"]       # [batch, 768]
+tokens = features["last_hidden_state"]    # [batch, length, hidden_size]
+last_token = features["last_token"]       # [batch, hidden_size]
 ```
 
-后续 AP-OOD 分支可将 `tokens` 和原始 `attention_mask` 传给独立的池化层，
-忽略掩码为 0 的填充位置。情感分类分支的池化参数由 `model.pooling` 单独持有。
+## AP-OOD 训练与预测
+
+先完成 SST-5 微调并生成 `best.pt`，然后在配置中开启 `ap_ood.enabled`。`ap_ood.aux_train` 可以列出多个辅助训练文件。
+支持带 `sentence` 列的 CSV 和 TSV，或每行一个样本的 TXT。空列表或 `aux_weight: 0` 使用仅 ID 的训练目标。
+AUX 应单独划分，使用最终测试集之外的数据。每轮以 SST-5 训练集为单位，每个 ID 批次最多搭配一个打乱后的 AUX 批次。
+
+```powershell
+python classifier.py --config configs/experiment.yaml --fit-ood
+python classifier.py --config configs/experiment.yaml --predict
+```
+
+检测器冻结分类模型，以 GPT-2 最后一层逐词元特征为输入，使用独立的多头、多查询点积池化。
+训练后用 SST-5 训练集拟合 ID 参考值。`threshold: null` 时在 SST-5 验证集上按 `id_acceptance` 校准阈值，
+也可在 YAML 中指定阈值。预测时分数大于阈值的样本输出 `-1`，其余保留情感等级 `0–4`。
+这一流程采用论文的距离、ID 正则化目标和 AUX 损失。阈值校准是针对本项目的决策步骤。
+[AP-OOD 论文 §2 与附录 C](https://arxiv.org/html/2602.06031v1#S2)
+
+输出保存在 `paths.output` 下的 `ap_ood.output` 子目录，含 `detector.pt`、`training.csv`、配置和预测文件。
+检测器绑定对应的 SST-5 检查点，重新训练检测器时请指定新的子目录。若使用独立混合测试文件，可将其设为
+`paths.test`。测试文件支持带 `id` 和 `sentence` 列的逗号或制表符分隔格式。
 
 ## Original CS 224N Default Final Project: Build GPT-2
 

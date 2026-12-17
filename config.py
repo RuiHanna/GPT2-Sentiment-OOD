@@ -14,15 +14,62 @@ import yaml
 from utils import CONFIG_NAME, hf_bucket_url, cached_path, is_remote_url
 
 
+GPT2_SIZES = ('small', 'medium', 'large', 'xl')
+ROUTING_DEFAULTS = dict(routing_iterations=2, routing_num_capsules=8, routing_dim=64)
+AP_OOD_DEFAULTS = dict(enabled=False, output='ap-ood', aux_train=[], epochs=5,
+                       batch_size=16, learning_rate=0.001, num_heads=32, num_queries=2,
+                       beta=1.0, aux_weight=1.0, id_acceptance=0.95, threshold=None)
+
+
+def validate_ap_ood(ood):
+  if type(ood['enabled']) is not bool:
+    raise ValueError('ap_ood.enabled must be a boolean')
+  for key in ('epochs', 'batch_size', 'num_heads', 'num_queries'):
+    if type(ood[key]) is not int or ood[key] < (2 if key == 'batch_size' else 1):
+      raise ValueError(f'Invalid ap_ood.{key}: {ood[key]}')
+  for key in ('learning_rate', 'beta', 'aux_weight', 'id_acceptance', 'threshold'):
+    value = ood[key]
+    if key == 'threshold' and value is None:
+      continue
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+      raise ValueError(f'ap_ood.{key} must be a finite nonnegative number')
+  if ood['learning_rate'] == 0 or not 0 < ood['id_acceptance'] <= 1:
+    raise ValueError('ap_ood requires learning_rate > 0 and 0 < id_acceptance <= 1')
+  if not isinstance(ood['aux_train'], list) or any(
+      not isinstance(path, str) or not path.strip() for path in ood['aux_train']):
+    raise ValueError('ap_ood.aux_train must be a list of file paths')
+  if not isinstance(ood['output'], str) or not ood['output'].strip():
+    raise ValueError('ap_ood.output must be a nonempty path')
+  directory = Path(ood['output'])
+  if directory.anchor or directory == Path('.') or '..' in directory.parts:
+    raise ValueError('ap_ood.output must be a subdirectory of paths.output')
+
+
 def load_experiment(path=None):
   """Read the SST experiment settings into the starter code's argument namespace."""
   if path is None:
     path = Path(__file__).parent / 'configs' / 'experiment.yaml'
   with open(path, encoding='utf-8') as stream:
     settings = yaml.safe_load(stream)
-  args = SimpleNamespace(**settings['paths'], **settings['model'], **settings['training'])
-  if args.pooling not in ('last_token', 'attention'):
+  paths = settings['paths'].copy()
+  pretrained_by_size = paths.pop('pretrained_by_size', None)
+  model = {**ROUTING_DEFAULTS, **settings['model']}
+  size = model.pop('size', 'small')
+  if size not in GPT2_SIZES:
+    raise ValueError(f"Unknown GPT-2 size: {size}. Choose from {', '.join(GPT2_SIZES)}")
+  if pretrained_by_size is not None:
+    paths['pretrained'] = pretrained_by_size.get(size)
+  if not isinstance(paths.get('pretrained'), str) or not paths['pretrained'].strip():
+    raise ValueError(f'No local pretrained directory configured for GPT-2 {size}')
+  args = SimpleNamespace(**paths, **model, **settings['training'], model_size=size)
+  args.ap_ood = {**AP_OOD_DEFAULTS, **settings.get('ap_ood', {})}
+  validate_ap_ood(args.ap_ood)
+  if args.pooling not in ('last_token', 'attention', 'heinsen'):
     raise ValueError(f"Unknown pooling mode: {args.pooling}")
+  if args.pooling == 'heinsen':
+    for key in ROUTING_DEFAULTS:
+      if type(getattr(args, key)) is not int or getattr(args, key) < 1:
+        raise ValueError(f'model.{key} must be a positive integer')
   if args.classifier not in ('linear', 'mlp'):
     raise ValueError(f"Unknown classifier: {args.classifier}")
   if args.classifier == 'mlp':
@@ -38,6 +85,8 @@ def load_experiment(path=None):
     raise ValueError("model.rdrop_alpha must be a finite nonnegative number")
   if args.fine_tune_mode not in ('last-linear-layer', 'full-model'):
     raise ValueError(f"Unknown fine_tune_mode: {args.fine_tune_mode}")
+  if type(args.seed) is not int or not 0 <= args.seed < 2**32:
+    raise ValueError('training.seed must be an integer in [0, 2**32)')
   if min(args.batch_size, args.eval_batch_size, args.gradient_accumulation_steps, args.epochs, args.max_length) < 1:
     raise ValueError("Batch size, accumulation steps, epochs and max_length must be positive")
   return args

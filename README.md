@@ -199,7 +199,23 @@ python classifier.py --config configs/experiment.yaml
 python classifier.py --config configs/experiment.yaml --predict
 ```
 
-在 YAML 中将 `model.fine_tune_mode` 设为 `full-model` 可微调整个模型，设为 `last-linear-layer` 可冻结主干。
+`model.fine_tune_mode` 控制 SST-5 微调时的参数范围。
+
+| 模式 | 可训练部分 |
+| --- | --- |
+| `full-model`（默认） | GPT-2 主干、池化层和分类头 |
+| `last-linear-layer` | 池化层和分类头。GPT-2 主干全冻结 |
+| `last-n-layers` | GPT-2 最后 `trainable_last_n_layers` 个 Transformer 块、末端 LayerNorm、池化层和分类头 |
+
+部分冻结时，词嵌入、位置嵌入和前面的 Transformer 块保持冻结，冻结部分的 Dropout 关闭。
+层数至少为 1，最多为所用 GPT-2 的实际层数。下面的配置在 GPT-2 Small 上解冻最后 4 个块。
+
+```yaml
+model:
+  fine_tune_mode: last-n-layers
+  trainable_last_n_layers: 4
+```
+
 每次更新的有效批量为 `batch_size × gradient_accumulation_steps`，评估使用单独的 `eval_batch_size`。
 FP16 只在 CUDA 训练时启用。预测命令使用已保存的最佳模型，输出验证集和测试集的制表符分隔文件。
 

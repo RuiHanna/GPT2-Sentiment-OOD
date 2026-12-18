@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import torch
+from torch.utils.checkpoint import checkpoint
 from transformers import GPT2Config, GPT2Model
 
 import classifier
@@ -44,12 +45,66 @@ class ClassifierTests(unittest.TestCase):
     self.assertTrue(all(p.grad is None for p in model.gpt.parameters()))
     self.assertIsNotNone(model.classifier.weight.grad)
 
+  def test_partial_fine_tuning_only_updates_selected_modules(self):
+    args = self.args
+    args.fine_tune_mode = 'last-n-layers'
+    args.trainable_last_n_layers = 2
+    args.gradient_checkpointing = True
+    config = GPT2Config(vocab_size=3, n_positions=8, n_embd=12, n_head=2, n_layer=3)
+    GPT2Model(config).save_pretrained(self.directory, safe_serialization=False)
+    model = classifier.GPT2SentimentClassifier(args)
+    gpt = model.gpt
+    frozen_modules = (gpt.word_embedding, gpt.pos_embedding, gpt.gpt_layers[0])
+    trainable_modules = tuple(gpt.gpt_layers[1:]) + (gpt.final_layer_norm, model.pooling, model.classifier)
+    frozen_parameters = [p for module in frozen_modules for p in module.parameters()]
+    trainable_parameters = [p for module in trainable_modules for p in module.parameters()]
+    self.assertTrue(all(not p.requires_grad for p in frozen_parameters))
+    self.assertTrue(all(p.requires_grad for p in trainable_parameters))
+    model.eval()
+    self.assertTrue(all(not module.training for module in model.modules()))
+    model.train()
+    self.assertFalse(gpt.embed_dropout.training)
+    self.assertFalse(gpt.gpt_layers[0].training)
+    self.assertTrue(all(module.training for module in trainable_modules))
+
+    frozen_before = [p.detach().clone() for p in frozen_parameters]
+    trainable_before = {p: p.detach().clone() for p in trainable_parameters}
+    ids = torch.tensor([[0, 1, 2], [1, 1, 0]])
+    mask = torch.tensor([[1, 1, 0], [1, 1, 1]])
+    with patch('models.gpt2.checkpoint', wraps=checkpoint) as checkpointed:
+      logits = model(ids, mask)
+    self.assertEqual([call.args[0] for call in checkpointed.call_args_list], list(gpt.gpt_layers[1:]))
+    model.compute_loss(logits, torch.tensor([0, 4])).backward()
+    optimizer = classifier.AdamW((p for p in model.parameters() if p.requires_grad))
+    optimizer.step()
+    for parameter, before in zip(frozen_parameters, frozen_before):
+      self.assertIsNone(parameter.grad)
+      self.assertTrue(torch.equal(parameter, before))
+    for module in trainable_modules:
+      self.assertTrue(any(not torch.equal(p, trainable_before[p]) for p in module.parameters()))
+
+  def test_partial_fine_tuning_checks_layer_count(self):
+    args = self.args
+    args.fine_tune_mode = 'last-n-layers'
+    args.trainable_last_n_layers = 2  # The fixture checkpoint contains one block.
+    with self.assertRaisesRegex(ValueError, 'trainable_last_n_layers'):
+      classifier.GPT2SentimentClassifier(args)
+
+    args.trainable_last_n_layers = 1
+    model = classifier.GPT2SentimentClassifier(args)
+    self.assertTrue(model.gpt.gpt_layers[0].training)
+    self.assertFalse(model.gpt.embed_dropout.training)
+    self.assertFalse(model.gpt.word_embedding.weight.requires_grad)
+
   def test_mlp_width_dropout_and_gradients(self):
     args = self.args
     args.classifier = 'mlp'
     args.mlp_hidden_size = 7
     args.dropout = 0.25
     model = classifier.GPT2SentimentClassifier(args).train()
+    self.assertEqual(args.fine_tune_mode, 'full-model')
+    self.assertTrue(all(p.requires_grad for p in model.gpt.parameters()))
+    self.assertTrue(all(module.training for module in model.gpt.modules()))
     head = model.classifier
     self.assertIsInstance(head, torch.nn.Sequential)
     self.assertEqual([type(layer) for layer in head], [torch.nn.Linear, torch.nn.GELU, torch.nn.Linear])

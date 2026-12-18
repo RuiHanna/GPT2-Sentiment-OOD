@@ -53,7 +53,7 @@ def load_experiment(path=None):
     settings = yaml.safe_load(stream)
   paths = settings['paths'].copy()
   pretrained_by_size = paths.pop('pretrained_by_size', None)
-  model = {**ROUTING_DEFAULTS, **settings['model']}
+  model = {**ROUTING_DEFAULTS, 'trainable_last_n_layers': 4, **settings['model']}
   size = model.pop('size', 'small')
   if size not in GPT2_SIZES:
     raise ValueError(f"Unknown GPT-2 size: {size}. Choose from {', '.join(GPT2_SIZES)}")
@@ -84,8 +84,11 @@ def load_experiment(path=None):
   if (type(args.rdrop_alpha) not in (int, float) or not math.isfinite(args.rdrop_alpha)
       or args.rdrop_alpha < 0):
     raise ValueError("model.rdrop_alpha must be a finite nonnegative number")
-  if args.fine_tune_mode not in ('last-linear-layer', 'full-model'):
+  if args.fine_tune_mode not in ('last-linear-layer', 'full-model', 'last-n-layers'):
     raise ValueError(f"Unknown fine_tune_mode: {args.fine_tune_mode}")
+  if args.fine_tune_mode == 'last-n-layers' and (
+      type(args.trainable_last_n_layers) is not int or args.trainable_last_n_layers < 1):
+    raise ValueError('model.trainable_last_n_layers must be a positive integer')
   if type(args.seed) is not int or not 0 <= args.seed < 2**32:
     raise ValueError('training.seed must be an integer in [0, 2**32)')
   if min(args.batch_size, args.eval_batch_size, args.gradient_accumulation_steps, args.epochs, args.max_length) < 1:

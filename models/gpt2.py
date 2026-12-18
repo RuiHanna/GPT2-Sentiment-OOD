@@ -55,7 +55,7 @@ class GPT2Model(GPTPreTrainedModel):
 
     # Pass the hidden states through the encoder layers.
     for layer in self.gpt_layers:
-      if self.training and self.config.gradient_checkpointing:
+      if self.training and layer.training and self.config.gradient_checkpointing:
         hidden_states = checkpoint(layer, hidden_states, extended_attention_mask, use_reentrant=False)
       else:
         hidden_states = layer(hidden_states, extended_attention_mask)

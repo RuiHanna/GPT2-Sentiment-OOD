@@ -18,7 +18,8 @@ paths:
 model:
   size: small
   num_labels: 5
-  fine_tune_mode: full-model
+  fine_tune_mode: full-model  # full-model, last-linear-layer, last-n-layers
+  trainable_last_n_layers: 4  # Used by last-n-layers.
   max_length: 128
   dropout: 0.3
   pooling: attention  # last_token, attention, heinsen

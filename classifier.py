@@ -54,7 +54,19 @@ class GPT2SentimentClassifier(torch.nn.Module):
     if config.max_length > self.gpt.config.max_position_embeddings:
       raise ValueError("max_length exceeds the GPT-2 position embedding table")
     self.frozen = config.fine_tune_mode == 'last-linear-layer'
-    self.gpt.requires_grad_(not self.frozen)
+    self.frozen_prefix_layers = None
+    if config.fine_tune_mode == 'last-n-layers':
+      trainable_layers = config.trainable_last_n_layers
+      layer_count = len(self.gpt.gpt_layers)
+      if type(trainable_layers) is not int or not 1 <= trainable_layers <= layer_count:
+        raise ValueError(f'model.trainable_last_n_layers must be an integer in [1, {layer_count}]')
+      self.frozen_prefix_layers = layer_count - trainable_layers
+      self.gpt.requires_grad_(False)
+      for layer in self.gpt.gpt_layers[self.frozen_prefix_layers:]:
+        layer.requires_grad_(True)
+      self.gpt.final_layer_norm.requires_grad_(True)
+    else:
+      self.gpt.requires_grad_(not self.frozen)
     self.gpt.config.gradient_checkpointing = config.gradient_checkpointing
     hidden_size = self.gpt.config.hidden_size
     # Both heads apply the same single dropout to the pooled representation.
@@ -85,6 +97,10 @@ class GPT2SentimentClassifier(torch.nn.Module):
     super().train(mode)
     if self.frozen:
       self.gpt.eval()
+    elif self.frozen_prefix_layers is not None:
+      self.gpt.embed_dropout.eval()
+      for layer in self.gpt.gpt_layers[:self.frozen_prefix_layers]:
+        layer.eval()
     return self
 
   def forward(self, input_ids, attention_mask, return_features=False):

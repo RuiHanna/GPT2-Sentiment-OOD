@@ -220,6 +220,43 @@ class ClassifierTests(unittest.TestCase):
     self.assertEqual(saved['metrics']['optimizer_steps'], 2)
 
   @patch.object(classifier, 'TQDM_DISABLE', True)
+  def test_scheduler_skips_overflow_and_counts_partial_accumulation(self):
+    args = self.args
+    args.scheduler, args.warmup_ratio = 'cosine', 0.25
+    args.epochs, args.batch_size, args.gradient_accumulation_steps = 2, 2, 2
+    args.train = args.dev = str(self.directory / 'labeled.tsv')
+    rows = [f"X{i}\ta\t{i}\n" for i in range(5)]
+    Path(args.train).write_text("id\tsentence\tsentiment\n" + ''.join(rows), encoding='utf-8')
+
+    attempted_rates = []
+
+    def step(optimizer):
+      attempted_rates.append(optimizer.param_groups[0]['lr'])
+      if len(attempted_rates) != 2:
+        optimizer.step()
+
+    with patch.object(classifier.torch.amp, 'GradScaler') as scaler_type:
+      scaler = scaler_type.return_value
+      scaler.scale.side_effect = lambda loss: loss
+      scaler.step.side_effect = step
+      scaler.get_scale.return_value = 1.0
+      classifier.train(args)
+
+    # Two groups per epoch, including the partial one. The skipped second attempt
+    # keeps the peak rate for the third attempt instead of advancing the decay.
+    expected = [0, args.learning_rate, args.learning_rate, 0.75 * args.learning_rate]
+    self.assertEqual(len(attempted_rates), len(expected))
+    for actual, target in zip(attempted_rates, expected):
+      self.assertAlmostEqual(actual, target)
+    with (self.directory / args.metrics).open(encoding='utf-8') as stream:
+      history = list(csv.DictReader(stream))
+    self.assertEqual([int(row['optimizer_steps']) for row in history], [1, 3])
+    self.assertEqual(float(history[0]['learning_rate']), 0.0)
+    self.assertAlmostEqual(float(history[1]['learning_rate']), expected[-1])
+    saved = torch.load(self.directory / args.checkpoint, weights_only=True)
+    self.assertEqual(saved['scheduler']['last_epoch'], saved['metrics']['optimizer_steps'])
+
+  @patch.object(classifier, 'TQDM_DISABLE', True)
   def test_partial_accumulation_and_prediction(self):
     args = self.args
     args.epochs, args.batch_size, args.gradient_accumulation_steps = 1, 2, 2
@@ -247,6 +284,8 @@ class ClassifierTests(unittest.TestCase):
         key = f'{split}_{metric}'
         self.assertEqual(float(rows[0][key]), saved['metrics'][key])
     self.assertEqual(saved['metrics']['optimizer_steps'], 2)
+    self.assertEqual(saved['metrics']['learning_rate'], args.learning_rate)
+    self.assertNotIn('scheduler', saved)
     self.assertTrue(all(state['step'] == 2 for state in saved['optim']['state'].values()))
     Path(args.test).write_text("id\tsentence\nTestA\ta\nTestB\tba\n", encoding='utf-8')
     classifier.test(args)

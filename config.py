@@ -61,7 +61,8 @@ def load_experiment(path=None):
     paths['pretrained'] = pretrained_by_size.get(size)
   if not isinstance(paths.get('pretrained'), str) or not paths['pretrained'].strip():
     raise ValueError(f'No local pretrained directory configured for GPT-2 {size}')
-  args = SimpleNamespace(**paths, **model, **settings['training'], model_size=size)
+  training = {'scheduler': 'none', 'warmup_ratio': 0.0, **settings['training']}
+  args = SimpleNamespace(**paths, **model, **training, model_size=size)
   args.ap_ood = {**AP_OOD_DEFAULTS, **settings.get('ap_ood', {})}
   validate_ap_ood(args.ap_ood)
   if args.pooling not in ('last_token', 'attention', 'heinsen'):
@@ -89,6 +90,10 @@ def load_experiment(path=None):
     raise ValueError('training.seed must be an integer in [0, 2**32)')
   if min(args.batch_size, args.eval_batch_size, args.gradient_accumulation_steps, args.epochs, args.max_length) < 1:
     raise ValueError("Batch size, accumulation steps, epochs and max_length must be positive")
+  if args.scheduler not in ('none', 'linear', 'cosine'):
+    raise ValueError('training.scheduler must be none, linear or cosine')
+  if type(args.warmup_ratio) not in (int, float) or not 0 <= args.warmup_ratio < 1:
+    raise ValueError('training.warmup_ratio must be a number in [0, 1)')
   return args
 
 

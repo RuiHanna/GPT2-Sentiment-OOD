@@ -177,6 +177,13 @@ MLP 头先将 768 维向量映射到 `model.mlp_hidden_size` 指定的正整数�
 `training.seed` 默认取 `11711`，运行入口设置 Python、NumPy 和 PyTorch 的随机种子。
 若沿用现有 Python 环境，先运行 `python -m pip install "matplotlib>=3.8"` 以生成曲线。
 
+`training.scheduler` 默认是 `none`，全程使用 `training.learning_rate`，旧配置可直接使用。
+选择 `linear` 或 `cosine` 可启用线性衰减或余弦衰减。将 `training.warmup_ratio` 设为 `0.1` 时，
+学习率在前约 10% 的计划优化器更新中从 0 线性升到 `training.learning_rate`，随后按所选策略衰减。
+将比例设为 `0` 可直接开始衰减。计划更新次数按每轮梯度累积后的批次数计算，包含轮末不足一组的批次。
+只有成功执行的优化器更新会推进调度，AMP 跳过更新时保持学习率。`train.log` 中的 `next LR` 是下次更新的学习率，
+`metrics.csv` 中的 `learning_rate` 是本轮最后一次成功更新用到的学习率。
+
 训练仅使用训练集和验证集。
 每轮结束后关闭 Dropout，在同一个模型上重新计算两个完整数据集的平均损失、
 Accuracy、五类 Macro-F1 和 MAE。
@@ -200,7 +207,7 @@ FP16 只在 CUDA 训练时启用。预测命令使用已保存的最佳模型，
 
 | 实验目录下的文件 | 内容 |
 | --- | --- |
-| `best.pt` | GPT-2 主干、所用池化层、分类头、优化器状态、配置、最佳轮次及其指标 |
+| `best.pt` | GPT-2 主干、所用池化层、分类头、优化器状态、配置、最佳轮次及其指标。启用调度时另存调度器状态 |
 | `train.log` | 训练配置、设备、批次进度、混合精度缩放系数、每轮指标和保存记录 |
 | `metrics.csv` | 每轮训练和验证的 Loss、Accuracy、Macro-F1、MAE，以及学习率、耗时、GPU 峰值显存与更新次数。启用 R-Drop 时另记三项训练过程指标 |
 | `loss_curve.png` / `accuracy_curve.png` | 每轮重新绘制训练集和验证集曲线 |

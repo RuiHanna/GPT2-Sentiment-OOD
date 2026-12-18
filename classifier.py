@@ -17,7 +17,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
-from transformers import GPT2Tokenizer
+from transformers import GPT2Tokenizer, get_scheduler
 from sklearn.metrics import f1_score, accuracy_score, mean_absolute_error
 
 from config import ROUTING_DEFAULTS, load_experiment
@@ -290,12 +290,15 @@ def make_loader(data, args, *, shuffle=False, labeled=True, batch_size=None):
   return DataLoader(dataset, shuffle=shuffle, batch_size=batch_size, collate_fn=dataset.collate_fn)
 
 
-def save_model(model, optimizer, args, metrics):
+def save_model(model, optimizer, args, metrics, scheduler=None):
   filepath = Path(args.output) / args.checkpoint
   filepath.parent.mkdir(parents=True, exist_ok=True)
   temporary = filepath.with_suffix(filepath.suffix + '.tmp')
-  torch.save({'model': model.state_dict(), 'optim': optimizer.state_dict(),
-              'args': vars(args), 'epoch': metrics['epoch'], 'metrics': metrics}, temporary)
+  checkpoint = {'model': model.state_dict(), 'optim': optimizer.state_dict(),
+                'args': vars(args), 'epoch': metrics['epoch'], 'metrics': metrics}
+  if scheduler is not None:
+    checkpoint['scheduler'] = scheduler.state_dict()
+  torch.save(checkpoint, temporary)
   temporary.replace(filepath)
 
 
@@ -361,6 +364,28 @@ def _train(args, log, metrics_file):
   use_amp = args.fp16 and device.type == 'cuda'
   scaler = torch.amp.GradScaler('cuda', enabled=use_amp)
   accumulation = args.gradient_accumulation_steps
+  total_steps = args.epochs * math.ceil(len(train_dataloader) / accumulation)
+  scheduler = None
+  warmup_steps = 0
+  if args.scheduler != 'none':
+    warmup_steps = min(math.ceil(args.warmup_ratio * total_steps), total_steps - 1)
+    scheduler = get_scheduler(args.scheduler, optimizer=optimizer, num_warmup_steps=warmup_steps,
+                              num_training_steps=total_steps)
+
+  optimizer_steps = 0
+  last_learning_rate = None
+
+  def after_optimizer_step(optimizer, _args, _kwargs):
+    nonlocal optimizer_steps, last_learning_rate
+    optimizer_steps += 1
+    last_learning_rate = optimizer.param_groups[0]['lr']
+    if scheduler is not None:
+      scheduler.step()
+
+  # GradScaler skips optimizer.step() for non-finite gradients, so the hook skips those updates too.
+  optimizer.register_step_post_hook(after_optimizer_step)
+  log(f"LR schedule={args.scheduler} | base LR {args.learning_rate:g} | "
+      f"warmup updates {warmup_steps}/{total_steps}")
   best_dev_acc = -1.0
   best_epoch = None
   history = []
@@ -369,6 +394,7 @@ def _train(args, log, metrics_file):
 
   for epoch in range(args.epochs):
     start = time.monotonic()
+    last_learning_rate = None
     if device.type == 'cuda':
       torch.cuda.reset_peak_memory_stats(device)
     log(f"Epoch {epoch + 1}/{args.epochs} started")
@@ -397,7 +423,8 @@ def _train(args, log, metrics_file):
         optimizer.zero_grad(set_to_none=True)
       if (step + 1) % 100 == 0 or step + 1 == len(train_dataloader):
         log(f"Epoch {epoch + 1} | batch {step + 1}/{len(train_dataloader)} | "
-            f"elapsed {time.monotonic() - start:.1f}s | AMP scale {scaler.get_scale():g}")
+            f"elapsed {time.monotonic() - start:.1f}s | AMP scale {scaler.get_scale():g} | "
+            f"next LR {optimizer.param_groups[0]['lr']:.6g}")
 
     # Evaluate both splits with dropout disabled at the same end-of-epoch weights.
     train_acc, train_f1, train_pred, train_true, *_, train_loss = model_eval(train_eval, model, device)
@@ -409,8 +436,8 @@ def _train(args, log, metrics_file):
                    dev_macro_f1=float(dev_f1),
                    train_mae=float(mean_absolute_error(train_true, train_pred)),
                    dev_mae=float(mean_absolute_error(dev_true, dev_pred)),
-                   optimizer_steps=optimizer.state[next(model.classifier.parameters())].get('step', 0),
-                   learning_rate=optimizer.param_groups[0]['lr'], epoch_seconds=time.monotonic() - start,
+                   optimizer_steps=optimizer_steps, learning_rate=last_learning_rate,
+                   epoch_seconds=time.monotonic() - start,
                    peak_gpu_memory_mib=(torch.cuda.max_memory_allocated(device) / 2**20
                                         if device.type == 'cuda' else None))
     if args.use_rdrop:
@@ -434,7 +461,7 @@ def _train(args, log, metrics_file):
     if dev_acc > best_dev_acc:
       best_dev_acc = dev_acc
       best_epoch = epoch + 1
-      save_model(model, optimizer, args, metrics)
+      save_model(model, optimizer, args, metrics, scheduler)
       log(f"Saved best checkpoint {args.checkpoint} for epoch {best_epoch}")
     history.append(metrics)
     update_curves(Path(args.output), history)

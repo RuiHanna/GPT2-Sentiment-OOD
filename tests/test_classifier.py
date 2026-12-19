@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import torch
+import yaml
 from torch.utils.checkpoint import checkpoint
 from transformers import GPT2Config, GPT2Model
 
@@ -82,6 +83,62 @@ class ClassifierTests(unittest.TestCase):
       self.assertTrue(torch.equal(parameter, before))
     for module in trainable_modules:
       self.assertTrue(any(not torch.equal(p, trainable_before[p]) for p in module.parameters()))
+
+  def test_m6_frozen_dropout_and_ce_rdrop(self):
+    args = load_experiment(Path(__file__).resolve().parents[1] / 'configs' / 'm6.yaml')
+    self.assertEqual((args.model_size, args.fine_tune_mode, args.trainable_last_n_layers),
+                     ('medium', 'last-n-layers', 9))
+    self.assertEqual((args.pooling, args.classifier, args.loss, args.rdrop_alpha),
+                     ('attention', 'mlp', 'ce', 1.0))
+    self.assertTrue(args.use_rdrop and args.keep_frozen_dropout)
+    self.assertEqual((args.epochs, args.scheduler, args.warmup_ratio), (15, 'none', 0.0))
+    self.assertFalse(args.gradient_checkpointing or args.ap_ood['enabled'])
+    self.assertNotEqual(args.output, load_experiment().output)
+
+    # Retain the 24-block split with a tiny hidden size for offline tests.
+    cfg = GPT2Config(vocab_size=3, n_positions=8, n_embd=12, n_head=2, n_layer=24)
+    GPT2Model(cfg).save_pretrained(self.directory, safe_serialization=False)
+    args.pretrained, args.max_length = str(self.directory), 8
+    model = classifier.GPT2SentimentClassifier(args)
+    gpt = model.gpt
+    frozen = [gpt.word_embedding, gpt.pos_embedding, *gpt.gpt_layers[:15]]
+    trained = [*gpt.gpt_layers[15:], gpt.final_layer_norm, model.pooling, model.classifier]
+    ids = torch.tensor([[0, 1, 2], [1, 1, 0]])
+    mask = torch.tensor([[1, 1, 0], [1, 1, 1]])
+    labels = torch.tensor([0, 4])
+    model.eval()
+    self.assertFalse(any(m.training for m in model.modules()))
+    with torch.no_grad():
+      features = model(ids, mask, return_features=True)
+      self.assertEqual(features['last_hidden_state'].shape, (2, 3, 12))
+      torch.testing.assert_close(features['logits'], model(ids, mask))
+
+    model.train()
+    self.assertTrue(gpt.embed_dropout.training)
+    self.assertTrue(all(m.training for m in gpt.gpt_layers))
+    passes = []
+    handle = model.register_forward_hook(lambda m, inputs, output: passes.append(output))
+    try:
+      total, task, kl = classifier.training_loss(model, ids, mask, labels, args)
+    finally:
+      handle.remove()
+    self.assertEqual(len(passes), 2)
+    ce = torch.nn.functional.cross_entropy
+    expected = sum(ce(x, labels, reduction='sum') for x in passes) / 2
+    torch.testing.assert_close(task, expected)
+    torch.testing.assert_close(total, expected + args.rdrop_alpha * kl)
+    total.backward()
+    self.assertTrue(all(not p.requires_grad and p.grad is None for m in frozen for p in m.parameters()))
+    self.assertTrue(all(p.requires_grad and p.grad is not None for m in trained for p in m.parameters()))
+
+  def test_frozen_dropout_requires_a_boolean(self):
+    cfg = Path(__file__).resolve().parents[1] / 'configs' / 'm6.yaml'
+    settings = yaml.safe_load(cfg.read_text(encoding='utf-8'))
+    settings['model']['keep_frozen_dropout'] = 'false'
+    invalid = self.directory / 'invalid.yaml'
+    invalid.write_text(yaml.safe_dump(settings), encoding='utf-8')
+    with self.assertRaisesRegex(ValueError, 'keep_frozen_dropout'):
+      load_experiment(invalid)
 
   def test_partial_fine_tuning_checks_layer_count(self):
     args = self.args

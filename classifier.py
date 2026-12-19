@@ -55,6 +55,7 @@ class GPT2SentimentClassifier(torch.nn.Module):
       raise ValueError("max_length exceeds the GPT-2 position embedding table")
     self.frozen = config.fine_tune_mode == 'last-linear-layer'
     self.frozen_prefix_layers = None
+    self.keep_frozen_dropout = getattr(config, 'keep_frozen_dropout', False)
     if config.fine_tune_mode == 'last-n-layers':
       trainable_layers = config.trainable_last_n_layers
       layer_count = len(self.gpt.gpt_layers)
@@ -97,7 +98,8 @@ class GPT2SentimentClassifier(torch.nn.Module):
     super().train(mode)
     if self.frozen:
       self.gpt.eval()
-    elif self.frozen_prefix_layers is not None:
+    elif self.frozen_prefix_layers is not None and not self.keep_frozen_dropout:
+      # M6 freezes parameters only. Other partial runs keep the prefix deterministic.
       self.gpt.embed_dropout.eval()
       for layer in self.gpt.gpt_layers[:self.frozen_prefix_layers]:
         layer.eval()

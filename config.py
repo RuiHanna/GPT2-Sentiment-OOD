@@ -89,6 +89,8 @@ def load_experiment(path=None):
   if args.fine_tune_mode == 'last-n-layers' and (
       type(args.trainable_last_n_layers) is not int or args.trainable_last_n_layers < 1):
     raise ValueError('model.trainable_last_n_layers must be a positive integer')
+  if type(model.get('keep_frozen_dropout', False)) is not bool:
+    raise ValueError('model.keep_frozen_dropout must be a boolean')
   if type(args.seed) is not int or not 0 <= args.seed < 2**32:
     raise ValueError('training.seed must be an integer in [0, 2**32)')
   if min(args.batch_size, args.eval_batch_size, args.gradient_accumulation_steps, args.epochs, args.max_length) < 1:

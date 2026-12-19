@@ -2,10 +2,11 @@
 
 项目基于 CS224N 起始代码实现 GPT-2、AdamW 和 SST-5 情感分类。
 当前默认配置为 **GPT-2 Small + Attention Pooling + MLP Head + 交叉熵（CE）**。
-五组实验共用 [configs/experiment.yaml](configs/experiment.yaml) 和同一个训练入口。
+五组 Small 实验使用 [configs/experiment.yaml](configs/experiment.yaml)，
+GPT-2 Medium 实验 M6 使用 [configs/m6.yaml](configs/m6.yaml)。均通过 `classifier.py` 运行。
 Heinsen Routing 和 AP-OOD 可在配置中开启。
 
-## 五组 SST-5 实验结果
+## GPT-2 Small 的五组 SST-5 实验结果
 
 五组实验分别从同一份 GPT-2 Small 预训练权重开始，全量微调 5 轮。
 每组按验证集 Accuracy 选择最佳轮次，并列时保留较早的一轮。表中同组的训练集和验证集指标来自同一个检查点。
@@ -47,11 +48,46 @@ MAE 表示预测等级与真实等级的平均绝对差，越小越好。前三�
 
 第五组在第 5 轮答对 497 条，比第 3 轮多答对 1 条，因此按 Accuracy 选中第 5 轮。
 在这次单随机种子实验中，Attention Pooling + MLP + CE 的验证集 Accuracy 最高、MAE 最低，Baseline 的 Macro-F1 最高。
-R-Drop 的实验结果仅对应本次 CORAL 配置和权重系数 1.0。
+以上五组中，只有第五组在 CORAL 上使用了 R-Drop，权重系数为 1.0。
 
 表中五组使用同一套训练参数。随机种子为 11711，最大序列长度为 128，
 分类头 Dropout 为 0.3。AdamW 学习率为 2e-5，权重衰减为 0.01。
 训练每批 8 条，梯度累积 1 步，评估每批 64 条。使用 CUDA 和 FP16，关闭梯度检查点。
+
+## M6 · GPT-2 Medium 的部分微调
+
+M6 从 GPT-2 Medium 原始预训练权重开始。Attention Pooling 将有效词元汇聚成 1,024 维向量，
+再由 MLP（1,024 → 256 → 5）预测情感等级。训练使用交叉熵和 R-Drop，权重系数为 1.0。
+每轮结束后关闭 Dropout，用同一份权重评估训练集和验证集。下表来自原始服务器运行记录，Loss 仅含交叉熵。
+
+| 轮次 | 数据集 | 正确数 / 样本数 | Loss | Accuracy | Macro-F1 | MAE ↓ |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 第 4 轮（最佳） | 训练集 | 6,021 / 8,544 | 0.7560 | 70.47% | 0.6919 | 0.3161 |
+| 第 4 轮（最佳） | 验证集 | 584 / 1,101 | 1.0958 | **53.04%** | 0.5190 | 0.5713 |
+| 第 15 轮 | 训练集 | 8,537 / 8,544 | 0.0062 | 99.92% | 0.9991 | 0.0008 |
+| 第 15 轮 | 验证集 | 535 / 1,101 | 2.5726 | 48.59% | 0.4760 | 0.6104 |
+
+训练共 15 轮，未启用早停。验证集准确率在第 4 轮达到最高值，之后训练准确率继续上升，
+到第 15 轮验证集少答对 49 条，出现明显过拟合。按验证集准确率选出的 `best.pt` 对应第 4 轮。
+M6 与前五组 Small 实验的主干规模、可训练层数和训练轮数均有差异，不能据此单独判断 R-Drop 的贡献。
+
+### 复现 M6
+
+按下节准备环境和 SST-5 数据。将 [GPT-2 Medium](https://huggingface.co/openai-community/gpt2-medium)
+的原始权重、配置及分词文件放在 `pretrained/gpt2-medium/`，文件名与下节 Small 示例相同。
+确认权重对应 24 层、隐藏维度 1,024、16 个注意力头。在分配到的单张 CUDA 设备上，从仓库根目录运行
+
+```bash
+python classifier.py --config configs/m6.yaml
+```
+
+- 冻结词嵌入、位置嵌入和前 15 个 Transformer 块的参数，更新最后 9 个块、末端 LayerNorm、池化层和分类头。
+  模型共 355,087,877 个参数，其中 113,632,773 个参与训练。
+  `keep_frozen_dropout: true` 让冻结部分在训练时也采样 Dropout 掩码。分类头前的 Dropout 为 0.3。
+- 随机种子为 11711，最大长度为 128。每批 2 条，梯度累积 4 步，有效批量为 8，评估每批 8 条。
+  AdamW 使用固定学习率 2e-5 和权重衰减 0.01。开启 FP16，关闭梯度检查点、预热、学习率调度及 AP-OOD。
+- `cuda:0` 指进程可见的第一张卡。最佳模型、日志、逐轮指标和曲线写入 `outputs/sst_medium_m6/`。
+  重复训练前请在 YAML 中设置新的输出目录。测试集不参与训练和选模。
 
 ## 环境和文件
 
@@ -64,7 +100,7 @@ python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
 ```
 
 训练设备默认自动选择 CUDA 或 CPU。使用 CUDA 时需安装与显卡匹配的 PyTorch 构建。
-训练、验证、预测和本地权重路径都在 [configs/experiment.yaml](configs/experiment.yaml) 中设置。
+训练、验证、预测和本地权重路径都在所选 YAML 的 `paths` 中设置。
 
 ```text
 data/
@@ -131,12 +167,12 @@ Algorithm 1 使用共享词元变换、带填充掩码的迭代路由，并把�
 池化后的向量仍可搭配线性或 MLP 分类头、CE 或 CORAL，并支持 R-Drop。
 
 两个分类头都在池化后应用一次 `model.dropout`。线性头直接使用池化后的向量。
-MLP 头先将 768 维向量映射到 `model.mlp_hidden_size` 指定的正整数宽度，再经过 GELU 和输出层。
+MLP 头先将池化向量映射到 `model.mlp_hidden_size` 指定的正整数宽度，再经过 GELU 和输出层。
 本次宽度为 256，Dropout 为 0.3。切回 `linear` 时会忽略隐藏层宽度，旧配置仍可直接使用。
 
 ### 输出与解码
 
-两组 MLP 实验都使用 `Linear(768, 256) → GELU` 隐藏层。切换 `model.loss` 时，程序同时切换输出层、训练目标和解码方式。
+Small 的 MLP 实验使用 `Linear(768, 256) → GELU` 隐藏层。切换 `model.loss` 时，程序同时切换输出层、训练目标和解码方式。
 包含输出层在内，CE 和 CORAL 的 MLP 分类头分别有 198,149 和 197,124 个可训练参数。
 
 - `ce` 使用五个类别分数和交叉熵，预测分数最高的类别。
@@ -153,11 +189,11 @@ MLP 头先将 768 维向量映射到 `model.mlp_hidden_size` 指定的正整数�
 两次前向都参与反向传播，有效批量保持不变。
 
 - CORAL 对每个阈值分别计算两次预测之间的双向 KL，取两个方向的平均值后对四个阈值求和。每个阈值对应一个伯努利分布。
-- CE 路径支持对五类 Softmax 分布计算对称 KL。表中三组 CE 实验均关闭 R-Drop。
+- CE 路径对五类 Softmax 分布计算对称 KL。Small 的三组 CE 实验均关闭 R-Drop，M6 开启 R-Drop。
 - `model.rdrop_alpha` 必须是有限的非负数。本次取 1.0。设为 0 时仍执行两次前向。
   要恢复单次前向训练，请将 `model.use_rdrop` 设为 `false`。
 
-启用 R-Drop 后，`metrics.csv` 额外记录训练过程中按样本平均的三个量。
+启用 R-Drop 后，`metrics.csv` 额外记录训练过程中按样本平均的三个量。下表以 Small 的第五组实验为例。
 
 | 字段 | 含义 | 第 5 轮 |
 | --- | --- | ---: |
@@ -207,7 +243,9 @@ python classifier.py --config configs/experiment.yaml --predict
 | `last-linear-layer` | 池化层和分类头。GPT-2 主干全冻结 |
 | `last-n-layers` | GPT-2 最后 `trainable_last_n_layers` 个 Transformer 块、末端 LayerNorm、池化层和分类头 |
 
-部分冻结时，词嵌入、位置嵌入和前面的 Transformer 块保持冻结，冻结部分的 Dropout 关闭。
+部分冻结时，词嵌入、位置嵌入和前面的 Transformer 块保持冻结，冻结部分的 Dropout 默认关闭。
+在 `last-n-layers` 模式下，设定 `model.keep_frozen_dropout: true` 可在训练期间保留这部分 Dropout。
+这一选项不改变可训练参数的范围。评估和预测时所有 Dropout 均关闭。
 层数至少为 1，最多为所用 GPT-2 的实际层数。下面的配置在 GPT-2 Small 上解冻最后 4 个块。
 
 ```yaml

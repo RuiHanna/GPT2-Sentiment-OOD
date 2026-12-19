@@ -1,0 +1,45 @@
+# SST-5, GPT-2 Medium. Run from the repository root on one visible CUDA device.
+paths:
+  train: data/ids-sst-train.csv
+  dev: data/ids-sst-dev.csv
+  test: data/ids-sst-test-student.csv
+  pretrained_by_size:
+    medium: pretrained/gpt2-medium
+  output: outputs/sst_medium_m6
+  checkpoint: best.pt
+  log: train.log
+  metrics: metrics.csv
+  dev_out: dev-predictions.csv
+  test_out: test-predictions.csv
+
+model:
+  size: medium
+  num_labels: 5
+  fine_tune_mode: last-n-layers
+  trainable_last_n_layers: 9
+  keep_frozen_dropout: true
+  max_length: 128
+  dropout: 0.3
+  pooling: attention
+  classifier: mlp
+  mlp_hidden_size: 256
+  loss: ce
+  use_rdrop: true
+  rdrop_alpha: 1.0
+
+training:
+  device: cuda:0
+  seed: 11711
+  epochs: 15
+  batch_size: 2
+  eval_batch_size: 8
+  gradient_accumulation_steps: 4
+  learning_rate: 0.00002
+  scheduler: none
+  warmup_ratio: 0.0
+  weight_decay: 0.01
+  fp16: true
+  gradient_checkpointing: false
+
+ap_ood:
+  enabled: false

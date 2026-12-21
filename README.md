@@ -246,6 +246,14 @@ python classifier.py --config configs/experiment.yaml --predict
 python evaluate_dev.py --config configs/experiment.yaml
 ```
 
+从同一情感检查点导出全部验证样本的五分类结果和分数。这个入口只读取 dev，即使 YAML 启用了 AP-OOD，
+也会直接使用情感分类头。报告默认为 `<paths.output>/dev-logits.csv`，包括原文、真实等级和预测等级。
+CE 输出原始 `logit_0`–`logit_4`，CORAL 输出由累积概率转成的 `log_prob_0`–`log_prob_4`。
+
+```bash
+python export_dev_logits.py --config configs/experiment.yaml
+```
+
 `model.fine_tune_mode` 控制 SST-5 微调时的参数范围。
 
 | 模式 | 可训练部分 |
@@ -334,6 +342,18 @@ python classifier.py --config configs/rotten_tomatoes_sst_short.yaml
 先完成 SST-5 微调并生成 `best.pt`，然后在配置中开启 `ap_ood.enabled`。`ap_ood.aux_train` 可以列出多个辅助训练文件。
 支持带 `sentence` 列的 CSV 和 TSV，或每行一个样本的 TXT。空列表或 `aux_weight: 0` 使用仅 ID 的训练目标。
 AUX 应单独划分，使用最终测试集之外的数据。每轮以 SST-5 训练集为单位，每个 ID 批次最多搭配一个打乱后的 AUX 批次。
+
+可以从 `data/ids-sst-train.csv` 和短语增强版 `data/ids-sst-train-phrases.csv` 采样，交替做整句乱序和局部乱序。
+脚本会过滤与 SST dev/test 重叠的词序、词袋或片段。把使用的混合测试集也传给 `--heldout`，以排除其乱序样本对应的原句和重叠短语。
+短语增强文件中重复的 SST 完整句只归到原句来源。
+
+```bash
+python prepare_shuffled_aux.py --sst-count 1000 --phrase-count 1000 --heldout data/test-set.csv
+```
+
+新文件 `data/ood_multi/aux_train_with_shuffle.csv` 保留原来的多来源 AUX，并附上 `sst_shuffle` 和
+`sst_phrase_shuffle` 两类负样本。用 `ap_ood.aux_train` 指向它、设置新的 `ap_ood.output` 和
+`threshold: null`，再拟合检测器。
 
 ```powershell
 python classifier.py --config configs/experiment.yaml --fit-ood

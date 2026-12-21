@@ -338,7 +338,10 @@ def train(args):
 
   if args.ap_ood['enabled']:
     raise ValueError('Set ap_ood.enabled=false for SST-5 training. Use --fit-ood to train the detector.')
+  source_checkpoint = getattr(args, 'init_from', None)
   if getattr(args, 'self_supervised', None):
+    if source_checkpoint:
+      raise ValueError('Remove self_supervised when training.init_from names a sentiment checkpoint.')
     from pretrain_reviews import backbone_path
     path = backbone_path(args)
     if not path.is_file():
@@ -349,6 +352,10 @@ def train(args):
                *(f'{metric}_curve.png' for metric in CURVES)):
     if (output / name).exists():
       raise FileExistsError(f"Existing run at {output / name}. Choose a new paths.output in the YAML.")
+  model = None
+  if source_checkpoint:
+    model = load_sentiment_checkpoint(args, torch.device('cpu'), checkpoint_path=source_checkpoint)
+
   with (output / args.log).open('x', encoding='utf-8') as log_file, \
        (output / args.metrics).open('x', encoding='utf-8', newline='') as metrics_file:
     def log(message):
@@ -361,13 +368,13 @@ def train(args):
       print(json.dumps(vars(args), ensure_ascii=False, indent=2), file=config_file)
     log(config_json)
     try:
-      _train(args, log, metrics_file)
+      _train(args, log, metrics_file, model=model)
     except Exception as error:
       log(f"Training failed: {error!r}")
       raise
 
 
-def _train(args, log, metrics_file):
+def _train(args, log, metrics_file, *, model=None):
   from training_curves import update_curves
 
   device = get_device(args)
@@ -381,11 +388,14 @@ def _train(args, log, metrics_file):
   hardware = torch.cuda.get_device_name(device) if device.type == 'cuda' else str(device)
   log(f"PyTorch {torch.__version__} | {hardware} | train={len(train_data)} dev={len(dev_dataloader.dataset)}")
 
-  model = GPT2SentimentClassifier(args)
-  if getattr(args, 'self_supervised', None):
-    from pretrain_reviews import backbone_path, load_pretrained_backbone
-    model.gpt.load_state_dict(load_pretrained_backbone(args))
-    log(f"Initialized GPT-2 from {backbone_path(args)}")
+  if model is None:
+    model = GPT2SentimentClassifier(args)
+    if getattr(args, 'self_supervised', None):
+      from pretrain_reviews import backbone_path, load_pretrained_backbone
+      model.gpt.load_state_dict(load_pretrained_backbone(args))
+      log(f"Initialized GPT-2 from {backbone_path(args)}")
+  else:
+    log(f"Initialized sentiment model from {args.init_from} | starting a new optimizer")
   model.to(device)
   optimizer = AdamW((p for p in model.parameters() if p.requires_grad),
                     lr=args.learning_rate, weight_decay=args.weight_decay)
@@ -414,9 +424,26 @@ def _train(args, log, metrics_file):
   optimizer.register_step_post_hook(after_optimizer_step)
   log(f"LR schedule={args.scheduler} | base LR {args.learning_rate:g} | "
       f"warmup updates {warmup_steps}/{total_steps}")
-  best_dev_acc = -1.0
-  best_epoch = None
+  eval_every_updates = getattr(args, 'eval_every_updates', 0)
+  rng_devices = [device] if device.type == 'cuda' else []
+  best_metrics = None
   history = []
+
+  def evaluate_dev():
+    accuracy, f1, predictions, labels, *_, loss = model_eval(dev_dataloader, model, device)
+    if not math.isfinite(loss):
+      raise FloatingPointError("Non-finite validation loss")
+    return dict(dev_loss=loss, dev_accuracy=float(accuracy), dev_macro_f1=float(f1),
+                dev_mae=float(mean_absolute_error(labels, predictions)))
+
+  def save_if_best(metrics):
+    nonlocal best_metrics
+    if best_metrics is None or metrics['dev_accuracy'] > best_metrics['dev_accuracy']:
+      save_model(model, optimizer, args, metrics, scheduler)
+      best_metrics = metrics
+      log(f"Saved best checkpoint {args.checkpoint} for epoch {metrics['epoch']} "
+          f"at update {metrics['optimizer_steps']}")
+
   log(f"Fine-tuning {sum(p.numel() for p in model.parameters() if p.requires_grad):,} parameters, "
       f"AMP={use_amp}, effective batch={args.batch_size * accumulation}")
 
@@ -445,25 +472,39 @@ def _train(args, log, metrics_file):
       if args.use_rdrop:
         component_sums += torch.stack((task.detach(), kl.detach()))
       scaler.scale(loss).backward()
-      if (step + 1) % accumulation == 0 or step + 1 == len(train_dataloader):
+      end_of_epoch = step + 1 == len(train_dataloader)
+      if (step + 1) % accumulation == 0 or end_of_epoch:
+        updates_before_step = optimizer_steps
         scaler.step(optimizer)
         scaler.update()
         optimizer.zero_grad(set_to_none=True)
-      if (step + 1) % 100 == 0 or step + 1 == len(train_dataloader):
+        if (eval_every_updates and not end_of_epoch and optimizer_steps > updates_before_step
+            and optimizer_steps % eval_every_updates == 0):
+          # DataLoader iteration consumes RNG even in eval mode.
+          with torch.random.fork_rng(devices=rng_devices):
+            metrics = evaluate_dev()
+          metrics.update(epoch=epoch + 1, batch=step + 1, optimizer_steps=optimizer_steps,
+                         learning_rate=last_learning_rate)
+          log(f"Epoch {epoch + 1} | update {optimizer_steps} | dev loss {metrics['dev_loss']:.6f} "
+              f"accuracy {metrics['dev_accuracy']:.6f} macro-F1 {metrics['dev_macro_f1']:.6f} "
+              f"MAE {metrics['dev_mae']:.6f}")
+          save_if_best(metrics)
+          model.train()
+      if (step + 1) % 100 == 0 or end_of_epoch:
         log(f"Epoch {epoch + 1} | batch {step + 1}/{len(train_dataloader)} | "
             f"elapsed {time.monotonic() - start:.1f}s | AMP scale {scaler.get_scale():g} | "
             f"next LR {optimizer.param_groups[0]['lr']:.6g}")
 
     # Evaluate both splits with dropout disabled at the same end-of-epoch weights.
     train_acc, train_f1, train_pred, train_true, *_, train_loss = model_eval(train_eval, model, device)
-    dev_acc, dev_f1, dev_pred, dev_true, *_, dev_loss = model_eval(dev_dataloader, model, device)
-    if not (math.isfinite(train_loss) and math.isfinite(dev_loss)):
-      raise FloatingPointError("Non-finite evaluation loss")
+    if not math.isfinite(train_loss):
+      raise FloatingPointError("Non-finite training-set evaluation loss")
+    dev = evaluate_dev()
     metrics = dict(epoch=epoch + 1, train_loss=train_loss, train_accuracy=float(train_acc),
-                   train_macro_f1=float(train_f1), dev_loss=dev_loss, dev_accuracy=float(dev_acc),
-                   dev_macro_f1=float(dev_f1),
+                   train_macro_f1=float(train_f1), dev_loss=dev['dev_loss'],
+                   dev_accuracy=dev['dev_accuracy'], dev_macro_f1=dev['dev_macro_f1'],
                    train_mae=float(mean_absolute_error(train_true, train_pred)),
-                   dev_mae=float(mean_absolute_error(dev_true, dev_pred)),
+                   dev_mae=dev['dev_mae'],
                    optimizer_steps=optimizer_steps, learning_rate=last_learning_rate,
                    epoch_seconds=time.monotonic() - start,
                    peak_gpu_memory_mib=(torch.cuda.max_memory_allocated(device) / 2**20
@@ -484,20 +525,19 @@ def _train(args, log, metrics_file):
     writer.writerow(metrics)
     metrics_file.flush()
     log(f"Epoch {epoch + 1} | train loss {train_loss:.6f} accuracy {train_acc:.6f} macro-F1 {train_f1:.6f}"
-        f" MAE {metrics['train_mae']:.6f} | dev loss {dev_loss:.6f} accuracy {dev_acc:.6f}"
-        f" macro-F1 {dev_f1:.6f} MAE {metrics['dev_mae']:.6f}")
-    if dev_acc > best_dev_acc:
-      best_dev_acc = dev_acc
-      best_epoch = epoch + 1
-      save_model(model, optimizer, args, metrics, scheduler)
-      log(f"Saved best checkpoint {args.checkpoint} for epoch {best_epoch}")
+        f" MAE {metrics['train_mae']:.6f} | dev loss {dev['dev_loss']:.6f} accuracy {dev['dev_accuracy']:.6f}"
+        f" macro-F1 {dev['dev_macro_f1']:.6f} MAE {dev['dev_mae']:.6f}")
+    save_if_best(metrics)
     history.append(metrics)
     update_curves(Path(args.output), history)
-  log(f"Training complete | best epoch {best_epoch} | best dev accuracy {best_dev_acc:.6f}")
+  log(f"Training complete | best epoch {best_metrics['epoch']} | "
+      f"best dev accuracy {best_metrics['dev_accuracy']:.6f} | best update {best_metrics['optimizer_steps']}")
 
 
-def load_sentiment_checkpoint(args, device):
-  saved = torch.load(Path(args.output) / args.checkpoint, map_location='cpu', weights_only=True)
+def load_sentiment_checkpoint(args, device, *, checkpoint_path=None):
+  if checkpoint_path is None:
+    checkpoint_path = Path(args.output) / args.checkpoint
+  saved = torch.load(checkpoint_path, map_location='cpu', weights_only=True)
   fields = ['num_labels', 'loss', 'max_length', 'pooling', 'classifier']
   if args.classifier == 'mlp':
     fields.append('mlp_hidden_size')

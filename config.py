@@ -85,7 +85,8 @@ def load_experiment(path=None):
     paths['pretrained'] = pretrained_by_size.get(size)
   if not isinstance(paths.get('pretrained'), str) or not paths['pretrained'].strip():
     raise ValueError(f'No local pretrained directory configured for GPT-2 {size}')
-  training = {'scheduler': 'none', 'warmup_ratio': 0.0, **settings['training']}
+  training = {'scheduler': 'none', 'warmup_ratio': 0.0, 'eval_every_updates': 0,
+              'init_from': None, **settings['training']}
   args = SimpleNamespace(**paths, **model, **training, model_size=size)
   args.ap_ood = {**AP_OOD_DEFAULTS, **settings.get('ap_ood', {})}
   args.self_supervised = load_self_supervised(settings.get('self_supervised'))
@@ -120,6 +121,10 @@ def load_experiment(path=None):
     raise ValueError('training.seed must be an integer in [0, 2**32)')
   if min(args.batch_size, args.eval_batch_size, args.gradient_accumulation_steps, args.epochs, args.max_length) < 1:
     raise ValueError("Batch size, accumulation steps, epochs and max_length must be positive")
+  if type(args.eval_every_updates) is not int or args.eval_every_updates < 0:
+    raise ValueError("training.eval_every_updates must be a nonnegative integer")
+  if args.init_from is not None and (not isinstance(args.init_from, str) or not args.init_from.strip()):
+    raise ValueError("training.init_from must be a checkpoint path or null")
   if args.scheduler not in ('none', 'linear', 'cosine'):
     raise ValueError('training.scheduler must be none, linear or cosine')
   if type(args.warmup_ratio) not in (int, float) or not 0 <= args.warmup_ratio < 1:

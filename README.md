@@ -220,6 +220,10 @@ Small 的 MLP 实验使用 `Linear(768, 256) → GELU` 隐藏层。切换 `model
 只有成功执行的优化器更新会推进调度，AMP 跳过更新时保持学习率。`train.log` 中的 `next LR` 是下次更新的学习率，
 `metrics.csv` 中的 `learning_rate` 是本轮最后一次成功更新用到的学习率。
 
+`training.eval_every_updates` 可在每隔指定次数的成功参数更新后评估 dev。例如设为 `1000`，梯度累积
+和 FP16 溢出跳过的步数都不会被算作额外更新。默认 `0` 只在轮末验证。轮内结果写入 `train.log`，
+和轮末结果一起按 dev Accuracy 选择 `best.pt`。轮末仍记录完整的 train/dev 指标和曲线。
+
 训练仅使用训练集和验证集。
 每轮结束后关闭 Dropout，在同一个模型上重新计算两个完整数据集的平均损失、
 Accuracy、五类 Macro-F1 和 MAE。
@@ -304,6 +308,19 @@ python classifier.py --config configs/rotten_tomatoes_ssl.yaml
 
 切换目标时复制 YAML，修改 `method` 和 `paths.output`，然后重新运行预训练和分类训练。已有分类配置可以只添加
 `self_supervised` 块并指定新输出目录，保留原有的分类训练设置。
+
+### 混合数据训练后用原始 SST-5 短训
+
+混合数据训练完成后，在新的 YAML 中将 `training.init_from` 指向该轮最佳的 `best.pt`，将 `paths.train`
+设为 `data/ids-sst-train.csv`，并使用新的 `paths.output`。模型配置应和源检查点兼容。短训会加载
+原来的主干、池化层和分类头，重新创建优化器与调度器。自监督训练和整模型初始化一次只选一种。
+
+如果第一阶段使用默认的 `configs/rotten_tomatoes_ssl.yaml`，可以直接运行下面的配置。默认学习率为
+`5e-6`，训练 2 轮，并在短训目录中按 SST-5 dev Accuracy 保存新的 `best.pt`。
+
+```bash
+python classifier.py --config configs/rotten_tomatoes_sst_short.yaml
+```
 
 ## AP-OOD 训练与预测
 

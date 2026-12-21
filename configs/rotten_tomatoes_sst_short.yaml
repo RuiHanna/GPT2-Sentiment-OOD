@@ -1,0 +1,40 @@
+# Start from the best SST+Phrase+IMDb checkpoint, then train on original SST-5.
+paths:
+  train: data/ids-sst-train.csv
+  dev: data/ids-sst-dev.csv
+  test: data/test-set.csv
+  pretrained: pretrained/gpt2
+  output: outputs/sst_small_original_short_ft
+  checkpoint: best.pt
+  log: train.log
+  metrics: metrics.csv
+  dev_out: dev-predictions.csv
+  test_out: test-predictions.csv
+
+model:
+  size: small
+  num_labels: 5
+  fine_tune_mode: full-model
+  max_length: 128
+  dropout: 0.3
+  pooling: attention
+  classifier: mlp
+  mlp_hidden_size: 256
+  loss: ce
+  use_rdrop: false
+  rdrop_alpha: 1.0
+
+training:
+  init_from: outputs/sst_small_rt_dapt/best.pt
+  device: auto
+  seed: 11711
+  epochs: 2
+  batch_size: 16
+  eval_batch_size: 32
+  eval_every_updates: 100
+  gradient_accumulation_steps: 2
+  learning_rate: 0.000005
+  scheduler: none
+  weight_decay: 0.01
+  fp16: true
+  gradient_checkpointing: false

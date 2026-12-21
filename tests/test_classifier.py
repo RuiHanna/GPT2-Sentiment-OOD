@@ -308,6 +308,58 @@ class ClassifierTests(unittest.TestCase):
         path.unlink()
 
   @patch.object(classifier, 'TQDM_DISABLE', True)
+  def test_short_training_initializes_from_complete_sentiment_checkpoint(self):
+    args = self.args
+    args.classifier = 'mlp'
+    args.epochs = 1
+    args.batch_size = 2
+    args.gradient_accumulation_steps = 1
+    args.output = str(self.directory / 'mixed')
+    args.train = str(self.directory / 'mixed.tsv')
+    args.dev = str(self.directory / 'dev.tsv')
+    header = "id\tsentence\tsentiment\n"
+    originals = [f"X{i}\tab\t{i}\n" for i in range(5)]
+    Path(args.train).write_text(header + ''.join(originals) + "Extra\tba\t1\n", encoding='utf-8')
+    Path(args.dev).write_text(header + ''.join(originals), encoding='utf-8')
+    classifier.train(args)
+
+    source = Path(args.output) / args.checkpoint
+    original_checkpoint = source.read_bytes()
+    saved = torch.load(source, map_location='cpu', weights_only=True)
+    self.assertEqual(saved['metrics']['optimizer_steps'], 3)
+    args.init_from = str(source)
+    args.output = str(self.directory / 'sst-only')
+    args.train = str(self.directory / 'sst-only.tsv')
+    Path(args.train).write_text(header + ''.join(originals), encoding='utf-8')
+    args.learning_rate = 5e-6
+    args.batch_size = 5
+
+    # Reject incompatible heads before writing any run logs.
+    args.classifier = 'linear'
+    with self.assertRaisesRegex(ValueError, 'classifier'):
+      classifier.train(args)
+    self.assertFalse((Path(args.output) / 'run_config.json').exists())
+    args.classifier = 'mlp'
+
+    original_training_loss = classifier.training_loss
+
+    def check_initial_weights(model, *inputs):
+      self.assertTrue(model.training)
+      for name, weight in model.state_dict().items():
+        torch.testing.assert_close(weight, saved['model'][name], atol=0, rtol=0)
+      return original_training_loss(model, *inputs)
+
+    with patch.object(classifier, 'training_loss', side_effect=check_initial_weights) as loss:
+      classifier.train(args)
+    loss.assert_called_once()
+    short = torch.load(Path(args.output) / args.checkpoint, map_location='cpu', weights_only=True)
+    self.assertEqual(short['args']['init_from'], str(source))
+    self.assertEqual(short['metrics']['optimizer_steps'], 1)
+    self.assertEqual(short['metrics']['learning_rate'], 5e-6)
+    self.assertTrue(all(state['step'] == 1 for state in short['optim']['state'].values()))
+    self.assertEqual(source.read_bytes(), original_checkpoint)
+
+  @patch.object(classifier, 'TQDM_DISABLE', True)
   def test_best_checkpoint_uses_dev_accuracy(self):
     args = self.args
     args.train = args.dev = str(self.directory / 'labeled.tsv')
@@ -330,6 +382,59 @@ class ClassifierTests(unittest.TestCase):
     self.assertEqual(saved['epoch'], 2)
     self.assertEqual(saved['metrics']['dev_accuracy'], 0.6)
     self.assertEqual(saved['metrics']['optimizer_steps'], 2)
+
+  @patch.object(classifier, 'TQDM_DISABLE', True)
+  def test_intra_epoch_validation_can_select_best_checkpoint(self):
+    args = self.args
+    args.epochs, args.batch_size, args.gradient_accumulation_steps = 1, 2, 2
+    args.eval_every_updates = 1
+    args.train = str(self.directory / 'train.tsv')
+    args.dev = str(self.directory / 'dev.tsv')
+    header = "id\tsentence\tsentiment\n"
+    rows = [f"X{i}\tab\t{i % 5}\n" for i in range(9)]
+    Path(args.train).write_text(header + ''.join(rows), encoding='utf-8')
+    Path(args.dev).write_text(header + ''.join(rows[:5]), encoding='utf-8')
+
+    attempts = 0
+    evaluated_paths = []
+    original_training_loss = classifier.training_loss
+
+    def step(optimizer):
+      nonlocal attempts
+      attempts += 1
+      if attempts != 2:
+        optimizer.step()
+
+    def training_loss(model, *inputs):
+      self.assertTrue(model.training)
+      return original_training_loss(model, *inputs)
+
+    def evaluate(loader, model, device):
+      model.eval()
+      evaluated_paths.append(len(loader.dataset))
+      truth = list(range(5))
+      accuracy = 1.0 if len(evaluated_paths) == 1 else 0.2
+      return accuracy, accuracy, truth, truth, ['ab'] * 5, list('ABCDE'), 1.0
+
+    with patch.object(classifier.torch.amp, 'GradScaler') as scaler_type, \
+         patch.object(classifier, 'model_eval', side_effect=evaluate), \
+         patch.object(classifier, 'training_loss', side_effect=training_loss):
+      scaler = scaler_type.return_value
+      scaler.scale.side_effect = lambda loss: loss
+      scaler.step.side_effect = step
+      scaler.get_scale.return_value = 1.0
+      classifier.train(args)
+
+    self.assertEqual(attempts, 3)
+    self.assertEqual(evaluated_paths, [5, 9, 5])
+    saved = torch.load(self.directory / args.checkpoint, weights_only=True)
+    self.assertEqual(saved['metrics']['batch'], 2)
+    self.assertEqual(saved['metrics']['optimizer_steps'], 1)
+    self.assertEqual(saved['metrics']['dev_accuracy'], 1.0)
+    self.assertTrue(all(state['step'] == 1 for state in saved['optim']['state'].values()))
+    with (self.directory / args.metrics).open(encoding='utf-8') as file:
+      history = list(csv.DictReader(file))
+    self.assertEqual([int(row['optimizer_steps']) for row in history], [2])
 
   @patch.object(classifier, 'TQDM_DISABLE', True)
   def test_scheduler_skips_overflow_and_counts_partial_accumulation(self):

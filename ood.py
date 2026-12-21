@@ -2,9 +2,11 @@
 
 import csv
 import math
+import sys
 from pathlib import Path
 
 import torch
+from tqdm import tqdm
 
 from modules.ap_ood import APOOD
 
@@ -48,11 +50,15 @@ def token_features(gpt, batch, device):
 
 def train_detector(detector, gpt, id_loader, aux_loader, options, device):
   optimizer = torch.optim.Adam(detector.parameters(), lr=options['learning_rate'])
-  for epoch in range(1, options['epochs'] + 1):
+  epochs = options['epochs']
+  show_progress_bar = sys.stderr.isatty()
+  for epoch in range(1, epochs + 1):
     auxiliary_batches = iter(aux_loader) if aux_loader is not None else None
     objective_sum = 0.0
     sample_count = 0
-    for batch in id_loader:
+    batches = tqdm(id_loader, desc=f'AP-OOD epoch {epoch}/{epochs}', unit='batch',
+                   disable=not show_progress_bar)
+    for step, batch in enumerate(batches, 1):
       aux = None
       count = len(batch['token_ids'])
       if auxiliary_batches is not None:
@@ -72,6 +78,12 @@ def train_detector(detector, gpt, id_loader, aux_loader, options, device):
       optimizer.step()
       objective_sum += value * count
       sample_count += count
+      objective = objective_sum / sample_count
+      if show_progress_bar:
+        batches.set_postfix(objective=f'{objective:.6f}', refresh=False)
+      elif step == 1 or step % 100 == 0:
+        print(f'AP-OOD epoch {epoch}/{epochs} | batch {step}/{len(id_loader)} | '
+              f'train objective {objective:.6f}', flush=True)
     yield epoch, objective_sum / sample_count
 
 

@@ -2,6 +2,7 @@
 
 只用于评估已有预测，不需要模型、GPU 或第三方 Python 库。
 从项目根目录运行：python evaluate_ood.py
+在预测文件旁生成 <预测文件名>-ood-errors.csv，记录 OOD 漏检（FN）和误检（FP）。
 """
 
 # ==================== 修改这里的三个文件路径 ====================
@@ -13,6 +14,7 @@ SST_TEST_PATH = "data/ids-sst-test-student.csv"
 import csv
 from collections import Counter
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 
 def read_table(path, required_columns):
@@ -48,6 +50,16 @@ def percentage(numerator, denominator):
     return f"{numerator / denominator:.2%}" if denominator else "不适用（分母为 0）"
 
 
+def write_error_report(path, errors):
+    with TemporaryDirectory(dir=path.parent) as directory:
+        temporary_path = Path(directory) / path.name
+        with temporary_path.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["error_type", "id", "sentence", "Predicted_Sentiment"])
+            writer.writerows(errors)
+        temporary_path.replace(path)
+
+
 def evaluate(prediction_path, mixed_test_path, sst_test_path):
     original = read_table(sst_test_path, ["sentence"])
     mixed = read_table(mixed_test_path, ["id", "sentence"])
@@ -79,21 +91,32 @@ def evaluate(prediction_path, mixed_test_path, sst_test_path):
 
     # 以 OOD 为正类：真阳性 TP、假阴性 FN、假阳性 FP、真阴性 TN。
     tp = fn = fp = tn = 0
+    errors = []
     for row, sample_id in zip(mixed, mixed_ids):
-        true_ood = normalize(row["sentence"]) not in original_counts
-        pred_ood = predicted[sample_id] == -1
+        sentence = row["sentence"]
+        label = predicted[sample_id]
+        true_ood = normalize(sentence) not in original_counts
+        pred_ood = label == -1
         if true_ood:
             if pred_ood:
                 tp += 1
             else:
                 fn += 1
+                errors.append(("FN", sample_id, sentence, label))
         elif pred_ood:
             fp += 1
+            errors.append(("FP", sample_id, sentence, label))
         else:
             tn += 1
 
     n = len(mixed)
     assert tn + fp == len(original)
+    prediction_file = Path(prediction_path)
+    report_path = prediction_file.with_name(f"{prediction_file.stem}-ood-errors.csv")
+    if report_path.resolve() in (Path(mixed_test_path).resolve(), Path(sst_test_path).resolve()):
+        raise ValueError(f"错误样本报告路径与输入文件冲突：{report_path}")
+    write_error_report(report_path, errors)
+
     print("=" * 60)
     print("测试集构成")
     print(f"混合测试集：{n} 条")
@@ -119,6 +142,7 @@ def evaluate(prediction_path, mixed_test_path, sst_test_path):
     print("=" * 60)
     print("以上是 OOD 检测指标。原始 SST 测试集没有情感真值标签，")
     print("因此无法仅凭这三个文件计算五分类情感准确率。")
+    print(f"OOD 错误样本已保存：{report_path}（漏检 {fn} 条，误检 {fp} 条）")
     return {"TP": tp, "FN": fn, "FP": fp, "TN": tn}
 
 

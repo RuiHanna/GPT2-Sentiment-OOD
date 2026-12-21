@@ -45,6 +45,30 @@ def validate_ap_ood(ood):
     raise ValueError('ap_ood.output must be a subdirectory of paths.output')
 
 
+def load_self_supervised(settings):
+  if settings is None:
+    return None
+  if not isinstance(settings, dict):
+    raise ValueError('self_supervised must be a mapping')
+  options = dict(epochs=1, batch_size=8, max_length=128, max_tokens=2000000,
+                 learning_rate=2e-5, temperature=0.05)
+  options.update(settings)
+  method = options.get('method')
+  if method not in ('dapt', 'contrastive'):
+    raise ValueError('self_supervised.method must be dapt or contrastive')
+  if not isinstance(options.get('corpus'), str) or not options['corpus'].strip():
+    raise ValueError('self_supervised.corpus must be a path to a review text file')
+  for key, minimum in (('epochs', 1), ('batch_size', 2 if method == 'contrastive' else 1),
+                       ('max_length', 2), ('max_tokens', 2)):
+    if type(options[key]) is not int or options[key] < minimum:
+      raise ValueError(f'self_supervised.{key} must be an integer >= {minimum}')
+  for key in ('learning_rate', 'temperature'):
+    value = options[key]
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+      raise ValueError(f'self_supervised.{key} must be finite and positive')
+  return options
+
+
 def load_experiment(path=None):
   """Read the SST experiment settings into the starter code's argument namespace."""
   if path is None:
@@ -64,6 +88,7 @@ def load_experiment(path=None):
   training = {'scheduler': 'none', 'warmup_ratio': 0.0, **settings['training']}
   args = SimpleNamespace(**paths, **model, **training, model_size=size)
   args.ap_ood = {**AP_OOD_DEFAULTS, **settings.get('ap_ood', {})}
+  args.self_supervised = load_self_supervised(settings.get('self_supervised'))
   validate_ap_ood(args.ap_ood)
   if args.pooling not in ('last_token', 'attention', 'heinsen'):
     raise ValueError(f"Unknown pooling mode: {args.pooling}")

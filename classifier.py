@@ -338,6 +338,11 @@ def train(args):
 
   if args.ap_ood['enabled']:
     raise ValueError('Set ap_ood.enabled=false for SST-5 training. Use --fit-ood to train the detector.')
+  if getattr(args, 'self_supervised', None):
+    from pretrain_reviews import backbone_path
+    path = backbone_path(args)
+    if not path.is_file():
+      raise FileNotFoundError(f'Missing {path}. Run pretrain_reviews.py with this config first.')
   output = Path(args.output)
   output.mkdir(parents=True, exist_ok=True)
   for name in (args.checkpoint, args.log, args.metrics, 'run_config.json',
@@ -376,7 +381,12 @@ def _train(args, log, metrics_file):
   hardware = torch.cuda.get_device_name(device) if device.type == 'cuda' else str(device)
   log(f"PyTorch {torch.__version__} | {hardware} | train={len(train_data)} dev={len(dev_dataloader.dataset)}")
 
-  model = GPT2SentimentClassifier(args).to(device)
+  model = GPT2SentimentClassifier(args)
+  if getattr(args, 'self_supervised', None):
+    from pretrain_reviews import backbone_path, load_pretrained_backbone
+    model.gpt.load_state_dict(load_pretrained_backbone(args))
+    log(f"Initialized GPT-2 from {backbone_path(args)}")
+  model.to(device)
   optimizer = AdamW((p for p in model.parameters() if p.requires_grad),
                     lr=args.learning_rate, weight_decay=args.weight_decay)
   use_amp = args.fp16 and device.type == 'cuda'

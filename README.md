@@ -280,6 +280,31 @@ tokens = features["last_hidden_state"]    # [batch, length, hidden_size]
 last_token = features["last_token"]       # [batch, hidden_size]
 ```
 
+## 用烂番茄影评做自监督预训练
+
+从仓库根目录运行。语料脚本读取 Kaggle 的 [Rotten Tomatoes Movies and Critic Reviews](https://www.kaggle.com/datasets/stefanoleone992/rotten-tomatoes-movies-and-critic-reviews-dataset)，默认只用电影上映日期和评论日期均为 2015 年及以后的评论，清理重复文本，并过滤与原始 SST-5 dev/test 共享的长片段或相同文本。混合测试集可以通过 `--heldout data/sst-mixed-test.tsv` 一并过滤。
+
+```bash
+python -m pip install kaggle
+python prepare_rotten_tomatoes.py --download
+python pretrain_reviews.py --config configs/rotten_tomatoes_ssl.yaml
+python classifier.py --config configs/rotten_tomatoes_ssl.yaml
+```
+
+下载使用容器里已配置的 Kaggle CLI 凭据（如该下载需要登录）。如果已手动下载，把解压后的
+`rotten_tomatoes_movies.csv` 和 `rotten_tomatoes_critic_reviews.csv` 放进
+`data/rotten_tomatoes/raw/`，运行 `python prepare_rotten_tomatoes.py` 即可。清洗语料写入 `data/rotten_tomatoes/clean_reviews.txt`。
+
+配置默认使用 GPT-2 Small，先在最多 200 万 GPT-2 token 的烂番茄文本上训练一轮，再用已有的
+`data/ids-sst-train-phrases-imdb.csv` 做 SST-5 五分类。下游训练会从同一 `paths.output` 的
+`self_supervised/backbone.pt` 初始化主干，并保存自己的 `best.pt`。对照已有 Small 基线时，把配置里的微调参数和评估集设为与基线一致。
+
+- `self_supervised.method: dapt` 使用因果语言模型的下一个 token 损失。
+- `self_supervised.method: contrastive` 使用同一句影评的两次独立 dropout 前向作为正对，其他影评作为同批负样本。显存允许时可增大该阶段的 `batch_size`。
+
+切换目标时复制 YAML，修改 `method` 和 `paths.output`，然后重新运行预训练和分类训练。已有分类配置可以只添加
+`self_supervised` 块并指定新输出目录，保留原有的分类训练设置。
+
 ## AP-OOD 训练与预测
 
 先完成 SST-5 微调并生成 `best.pt`，然后在配置中开启 `ap_ood.enabled`。`ap_ood.aux_train` 可以列出多个辅助训练文件。

@@ -50,12 +50,13 @@ def percentage(numerator, denominator):
     return f"{numerator / denominator:.2%}" if denominator else "不适用（分母为 0）"
 
 
-def write_error_report(path, errors):
+def write_error_report(path, errors, *,
+                       columns=("error_type", "id", "sentence", "Predicted_Sentiment")):
     with TemporaryDirectory(dir=path.parent) as directory:
         temporary_path = Path(directory) / path.name
         with temporary_path.open("w", encoding="utf-8", newline="") as stream:
             writer = csv.writer(stream)
-            writer.writerow(["error_type", "id", "sentence", "Predicted_Sentiment"])
+            writer.writerow(columns)
             writer.writerows(errors)
         temporary_path.replace(path)
 

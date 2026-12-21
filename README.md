@@ -239,6 +239,13 @@ python classifier.py --config configs/experiment.yaml
 python classifier.py --config configs/experiment.yaml --predict
 ```
 
+用同一份配置导出验证集预测错的样本。报告写在验证集预测文件旁边，默认名为
+`dev-predictions-errors.csv`，包括样本 ID、原文、预测等级、真实等级和错误类型。
+
+```bash
+python evaluate_dev.py --config configs/experiment.yaml
+```
+
 `model.fine_tune_mode` 控制 SST-5 微调时的参数范围。
 
 | 模式 | 可训练部分 |

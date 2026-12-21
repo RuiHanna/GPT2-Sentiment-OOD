@@ -26,6 +26,7 @@ from modules.attention_pooling import AttentionPooling
 from modules.coral import CoralHead, coral_decode, coral_loss
 from modules.heinsen_routing import HeinsenRouting
 from modules.rdrop import symmetric_kl
+from modules.word_shuffle import shuffle_words
 from optimizer import AdamW
 from tqdm import tqdm
 
@@ -146,6 +147,21 @@ class SentimentDataset(Dataset):
                               return_tensors='pt', padding=True, truncation=True,
                               max_length=self.p.max_length)
     return encoding['input_ids'], encoding['attention_mask']
+
+  def shuffled_batch(self, sentences, probability, max_span, rng, device):
+    indices = []
+    shuffled = []
+    for index, sentence in enumerate(sentences):
+      if rng.random() >= probability:
+        continue
+      view = shuffle_words(sentence, max_span, rng)
+      if view is not None:
+        indices.append(index)
+        shuffled.append(view)
+    if not shuffled:
+      return None
+    ids, mask = self.tokenize(shuffled)
+    return ids.to(device), mask.to(device), torch.tensor(indices, device=device)
 
   def pad_data(self, data):
     sents = [x[0] for x in data]
@@ -320,24 +336,34 @@ def save_model(model, optimizer, args, metrics, scheduler=None):
   temporary.replace(filepath)
 
 
-def training_loss(model, ids, mask, labels, args):
+def training_loss(model, ids, mask, labels, args, shuffled=None):
   """Return batch sums. The caller normalizes by the actual accumulation group size."""
   first = model(ids, mask)
-  task = model.compute_loss(first, labels, reduction='sum')
-  if not args.use_rdrop:
-    return task, task, None
+  reduction = 'sum' if shuffled is None else 'none'
+  task = model.compute_loss(first, labels, reduction=reduction)
+  kl = None
+  if args.use_rdrop:
+    second = model(ids, mask)
+    task = 0.5 * (task + model.compute_loss(second, labels, reduction=reduction))
+    kl = symmetric_kl(first, second, model.loss_type).sum()
 
-  second = model(ids, mask)
-  task = 0.5 * (task + model.compute_loss(second, labels, reduction='sum'))
-  kl = symmetric_kl(first, second, model.loss_type).sum()
-  return task + args.rdrop_alpha * kl, task, kl
+  if shuffled is not None:
+    shuffled_ids, shuffled_mask, indices = shuffled
+    augmented = model(shuffled_ids, shuffled_mask)
+    augmented_loss = model.compute_loss(augmented, labels[indices], reduction='none')
+    # Average the two supervised views only for augmented examples.
+    task = task.sum() + 0.5 * (augmented_loss - task[indices]).sum()
+  total = task if kl is None else task + args.rdrop_alpha * kl
+  return total, task, kl
 
 
-def train(args):
+def train(args, *, model=None, label_map=None, selection_metric='dev_accuracy'):
   from training_curves import CURVES
 
   if args.ap_ood['enabled']:
     raise ValueError('Set ap_ood.enabled=false for SST-5 training. Use --fit-ood to train the detector.')
+  if model is not None and (getattr(args, 'init_from', None) or getattr(args, 'self_supervised', None)):
+    raise ValueError('A supplied model already has its initial weights.')
   source_checkpoint = getattr(args, 'init_from', None)
   if getattr(args, 'self_supervised', None):
     if source_checkpoint:
@@ -352,7 +378,6 @@ def train(args):
                *(f'{metric}_curve.png' for metric in CURVES)):
     if (output / name).exists():
       raise FileExistsError(f"Existing run at {output / name}. Choose a new paths.output in the YAML.")
-  model = None
   if source_checkpoint:
     model = load_sentiment_checkpoint(args, torch.device('cpu'), checkpoint_path=source_checkpoint)
 
@@ -368,23 +393,48 @@ def train(args):
       print(json.dumps(vars(args), ensure_ascii=False, indent=2), file=config_file)
     log(config_json)
     try:
-      _train(args, log, metrics_file, model=model)
+      _train(args, log, metrics_file, model=model, label_map=label_map,
+             selection_metric=selection_metric)
     except Exception as error:
       log(f"Training failed: {error!r}")
       raise
 
 
-def _train(args, log, metrics_file, *, model=None):
+def remap_labels(data, label_map):
+  if label_map is None:
+    return data
+  try:
+    mapped = []
+    for sentence, label, sample_id in data:
+      target = label_map[label]
+      if target is not None:
+        mapped.append((sentence, target, sample_id))
+    return mapped
+  except KeyError as error:
+    raise ValueError(f"Unexpected source sentiment label: {error.args[0]}") from error
+
+
+def unlabeled_text(data):
+  return [(sentence, sample_id) for sentence, _, sample_id in data]
+
+
+def _train(args, log, metrics_file, *, model=None, label_map=None, selection_metric='dev_accuracy'):
   from training_curves import update_curves
 
   device = get_device(args)
   train_data, num_labels = load_data(args.train, 'train')
+  if label_map is not None:
+    train_data = remap_labels(train_data, label_map)
+    num_labels = len({label for _, label, _ in train_data})
   if num_labels != args.num_labels:
     raise ValueError(f"Expected {args.num_labels} sentiment labels, got {num_labels}")
   train_dataloader = make_loader(train_data, args, shuffle=True)
   train_eval = DataLoader(train_dataloader.dataset, batch_size=args.eval_batch_size,
                           collate_fn=train_dataloader.collate_fn)
-  dev_dataloader = make_loader(load_data(args.dev, 'valid'), args)
+  dev_data = remap_labels(load_data(args.dev, 'valid'), label_map)
+  if not dev_data:
+    raise ValueError('No development examples for the selected sentiment grades')
+  dev_dataloader = make_loader(dev_data, args)
   hardware = torch.cuda.get_device_name(device) if device.type == 'cuda' else str(device)
   log(f"PyTorch {torch.__version__} | {hardware} | train={len(train_data)} dev={len(dev_dataloader.dataset)}")
 
@@ -394,7 +444,7 @@ def _train(args, log, metrics_file, *, model=None):
       from pretrain_reviews import backbone_path, load_pretrained_backbone
       model.gpt.load_state_dict(load_pretrained_backbone(args))
       log(f"Initialized GPT-2 from {backbone_path(args)}")
-  else:
+  elif getattr(args, 'init_from', None):
     log(f"Initialized sentiment model from {args.init_from} | starting a new optimizer")
   model.to(device)
   optimizer = AdamW((p for p in model.parameters() if p.requires_grad),
@@ -438,7 +488,7 @@ def _train(args, log, metrics_file, *, model=None):
 
   def save_if_best(metrics):
     nonlocal best_metrics
-    if best_metrics is None or metrics['dev_accuracy'] > best_metrics['dev_accuracy']:
+    if best_metrics is None or metrics[selection_metric] > best_metrics[selection_metric]:
       save_model(model, optimizer, args, metrics, scheduler)
       best_metrics = metrics
       log(f"Saved best checkpoint {args.checkpoint} for epoch {metrics['epoch']} "
@@ -446,6 +496,11 @@ def _train(args, log, metrics_file, *, model=None):
 
   log(f"Fine-tuning {sum(p.numel() for p in model.parameters() if p.requires_grad):,} parameters, "
       f"AMP={use_amp}, effective batch={args.batch_size * accumulation}")
+  shuffle_probability = getattr(args, 'word_shuffle_prob', 0.0)
+  shuffle_span = getattr(args, 'word_shuffle_span', 4)
+  shuffle_rng = random.Random(args.seed)
+  if shuffle_probability:
+    log(f"Word shuffle | probability {shuffle_probability:g} | max span {shuffle_span} words")
 
   for epoch in range(args.epochs):
     start = time.monotonic()
@@ -454,6 +509,7 @@ def _train(args, log, metrics_file, *, model=None):
       torch.cuda.reset_peak_memory_stats(device)
     log(f"Epoch {epoch + 1}/{args.epochs} started")
     model.train()
+    augmented_count = 0
     if args.use_rdrop:
       component_sums = torch.zeros(2, device=device, dtype=torch.float64)
     optimizer.zero_grad(set_to_none=True)
@@ -463,11 +519,18 @@ def _train(args, log, metrics_file, *, model=None):
       mask = batch['attention_mask'].to(device)
       labels = batch['labels'].to(device)
 
+      shuffled = None
+      if shuffle_probability:
+        shuffled = train_dataloader.dataset.shuffled_batch(
+          batch['sents'], shuffle_probability, shuffle_span, shuffle_rng, device)
+        if shuffled is not None:
+          augmented_count += shuffled[2].numel()
+
       # Normalize by the actual number of examples in this update, including the final partial group.
       if step % accumulation == 0:
         group_size = min(args.batch_size * accumulation, len(train_data) - step * args.batch_size)
       with torch.autocast(device_type=device.type, enabled=use_amp):
-        total, task, kl = training_loss(model, ids, mask, labels, args)
+        total, task, kl = training_loss(model, ids, mask, labels, args, shuffled)
         loss = total / group_size
       if args.use_rdrop:
         component_sums += torch.stack((task.detach(), kl.detach()))
@@ -494,6 +557,9 @@ def _train(args, log, metrics_file, *, model=None):
         log(f"Epoch {epoch + 1} | batch {step + 1}/{len(train_dataloader)} | "
             f"elapsed {time.monotonic() - start:.1f}s | AMP scale {scaler.get_scale():g} | "
             f"next LR {optimizer.param_groups[0]['lr']:.6g}")
+
+    if shuffle_probability:
+      log(f"Epoch {epoch + 1} | word shuffle augmented {augmented_count}/{len(train_data)} examples")
 
     # Evaluate both splits with dropout disabled at the same end-of-epoch weights.
     train_acc, train_f1, train_pred, train_true, *_, train_loss = model_eval(train_eval, model, device)
@@ -532,9 +598,11 @@ def _train(args, log, metrics_file, *, model=None):
     update_curves(Path(args.output), history)
   log(f"Training complete | best epoch {best_metrics['epoch']} | "
       f"best dev accuracy {best_metrics['dev_accuracy']:.6f} | best update {best_metrics['optimizer_steps']}")
+  if selection_metric != 'dev_accuracy':
+    log(f"Checkpoint selection | {selection_metric} {best_metrics[selection_metric]:.6f}")
 
 
-def load_sentiment_checkpoint(args, device, *, checkpoint_path=None):
+def load_sentiment_checkpoint(args, device, *, checkpoint_path=None, expected_args=None):
   if checkpoint_path is None:
     checkpoint_path = Path(args.output) / args.checkpoint
   saved = torch.load(checkpoint_path, map_location='cpu', weights_only=True)
@@ -545,9 +613,11 @@ def load_sentiment_checkpoint(args, device, *, checkpoint_path=None):
     fields.extend(ROUTING_DEFAULTS)
   if 'model_size' in saved['args']:
     fields.append('model_size')
-  for field in fields:
-    if getattr(args, field) != saved['args'].get(field):
-      raise ValueError(f'Use the same model setting for {field} as in the sentiment checkpoint')
+  expected = {field: getattr(args, field) for field in fields}
+  expected.update(expected_args or {})
+  for field, value in expected.items():
+    if value != saved['args'].get(field):
+      raise ValueError(f'Sentiment checkpoint {checkpoint_path} is incompatible with {field}')
   model = GPT2SentimentClassifier(args)
   model.load_state_dict(saved['model'])
   del saved
@@ -576,8 +646,9 @@ def fit_ood(args):
   dev_data = load_data(args.dev, 'valid')
   if len(train_data) < 2 or not dev_data:
     raise ValueError('AP-OOD requires at least two training examples and a nonempty dev set')
-  id_loader = make_loader(train_data, args, shuffle=True, batch_size=batch_size)
-  dev_loader = make_loader(dev_data, args, batch_size=batch_size)
+  id_loader = make_loader(unlabeled_text(train_data), args, shuffle=True, labeled=False,
+                          batch_size=batch_size)
+  dev_loader = make_loader(unlabeled_text(dev_data), args, labeled=False, batch_size=batch_size)
   aux_loader = None
   if options['aux_train'] and options['aux_weight']:
     aux_data = load_aux_data(options['aux_train'])

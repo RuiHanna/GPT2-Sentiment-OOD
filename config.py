@@ -86,7 +86,8 @@ def load_experiment(path=None):
   if not isinstance(paths.get('pretrained'), str) or not paths['pretrained'].strip():
     raise ValueError(f'No local pretrained directory configured for GPT-2 {size}')
   training = {'scheduler': 'none', 'warmup_ratio': 0.0, 'eval_every_updates': 0,
-              'init_from': None, **settings['training']}
+              'init_from': None, 'word_shuffle_prob': 0.0, 'word_shuffle_span': 4,
+              **settings['training']}
   args = SimpleNamespace(**paths, **model, **training, model_size=size)
   args.ap_ood = {**AP_OOD_DEFAULTS, **settings.get('ap_ood', {})}
   args.self_supervised = load_self_supervised(settings.get('self_supervised'))
@@ -125,6 +126,10 @@ def load_experiment(path=None):
     raise ValueError("training.eval_every_updates must be a nonnegative integer")
   if args.init_from is not None and (not isinstance(args.init_from, str) or not args.init_from.strip()):
     raise ValueError("training.init_from must be a checkpoint path or null")
+  if type(args.word_shuffle_prob) not in (int, float) or not 0 <= args.word_shuffle_prob <= 1:
+    raise ValueError("training.word_shuffle_prob must be a number in [0, 1]")
+  if type(args.word_shuffle_span) is not int or args.word_shuffle_span < 2:
+    raise ValueError("training.word_shuffle_span must be an integer >= 2")
   if args.scheduler not in ('none', 'linear', 'cosine'):
     raise ValueError('training.scheduler must be none, linear or cosine')
   if type(args.warmup_ratio) not in (int, float) or not 0 <= args.warmup_ratio < 1:

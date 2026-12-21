@@ -38,6 +38,8 @@ training:
   epochs: 5
   batch_size: 2
   eval_batch_size: 16
+  word_shuffle_prob: 0.0  # Chance to add a same-label word-shuffled view during SST training.
+  word_shuffle_span: 4  # Maximum number of consecutive words to shuffle.
   gradient_accumulation_steps: 4
   learning_rate: 0.00002
   scheduler: none  # none, linear, cosine

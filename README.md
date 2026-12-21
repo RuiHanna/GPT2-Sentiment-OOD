@@ -224,6 +224,12 @@ Small 的 MLP 实验使用 `Linear(768, 256) → GELU` 隐藏层。切换 `model
 和 FP16 溢出跳过的步数都不会被算作额外更新。默认 `0` 只在轮末验证。轮内结果写入 `train.log`，
 和轮末结果一起按 dev Accuracy 选择 `best.pt`。轮末仍记录完整的 train/dev 指标和曲线。
 
+情感训练可用 `training.word_shuffle_prob` 启用在线词序增强，默认 `0.0`。例如设为 `0.2`，
+每轮会对约 20% 的原句尝试生成一个同标签副本。原句仍参与训练，被增强样本的监督损失取原句与副本的平均值。
+`training.word_shuffle_span` 控制每次最多打乱几个连续词（默认 `4`）。只在标点划分的片段内打乱，
+并跳过含常见否定或转折词的片段。日志记录实际增强数量。训练文件仍提供未打乱的文本，
+验证、预测和 AP-OOD 拟合使用原文。
+
 训练仅使用训练集和验证集。
 每轮结束后关闭 Dropout，在同一个模型上重新计算两个完整数据集的平均损失、
 Accuracy、五类 Macro-F1 和 MAE。
@@ -343,18 +349,6 @@ python classifier.py --config configs/rotten_tomatoes_sst_short.yaml
 支持带 `sentence` 列的 CSV 和 TSV，或每行一个样本的 TXT。空列表或 `aux_weight: 0` 使用仅 ID 的训练目标。
 AUX 应单独划分，使用最终测试集之外的数据。每轮以 SST-5 训练集为单位，每个 ID 批次最多搭配一个打乱后的 AUX 批次。
 
-可以从 `data/ids-sst-train.csv` 和短语增强版 `data/ids-sst-train-phrases.csv` 采样，交替做整句乱序和局部乱序。
-脚本会过滤与 SST dev/test 重叠的词序、词袋或片段。把使用的混合测试集也传给 `--heldout`，以排除其乱序样本对应的原句和重叠短语。
-短语增强文件中重复的 SST 完整句只归到原句来源。
-
-```bash
-python prepare_shuffled_aux.py --sst-count 1000 --phrase-count 1000 --heldout data/test-set.csv
-```
-
-新文件 `data/ood_multi/aux_train_with_shuffle.csv` 保留原来的多来源 AUX，并附上 `sst_shuffle` 和
-`sst_phrase_shuffle` 两类负样本。用 `ap_ood.aux_train` 指向它、设置新的 `ap_ood.output` 和
-`threshold: null`，再拟合检测器。
-
 ```powershell
 python classifier.py --config configs/experiment.yaml --fit-ood
 python classifier.py --config configs/experiment.yaml --predict
@@ -369,6 +363,42 @@ python classifier.py --config configs/experiment.yaml --predict
 输出保存在 `paths.output` 下的 `ap_ood.output` 子目录，含 `detector.pt`、`training.csv`、配置和预测文件。
 检测器绑定对应的 SST-5 检查点，重新训练检测器时请指定新的子目录。若使用独立混合测试文件，可将其设为
 `paths.test`。测试文件支持带 `id` 和 `sentence` 列的逗号或制表符分隔格式。
+
+## AP-OOD 与中性分类级联
+
+`configs/neutral_cascade.yaml` 的 `sentiment_config` 指向实际训练 GPT-2 Small 五分类 CE 检查点的配置。
+级联继承其训练、验证、测试和 tokenizer 设置。`sentiment_classes: 5` 使用五分类主模型，
+已有对应的 `best.pt` 和 `detector.pt` 时可直接训练中性模型。`sentiment_classes: 4` 训练
+单独的非中性头，只在训练和验证这个头时跳过原标签 `2`，并把 `0、1、3、4` 映射成四个内部索引。
+中性二分类和 AP-OOD 在两种模式下都继续使用包含中性的原训练集和验证集。
+
+四分类模式的主模型、检测器、中性模型和预测各自写入 `<output>/four-class/`，与五分类模式分开。
+首次切到四分类时按下面顺序训练，之后可以复用四分类模式下的检查点。若源 YAML 配置了
+`training.init_from`，四分类头会从该五分类检查点摘取四个对应输出；若配置了 `self_supervised`，
+则加载该实验已有的自监督主干。
+
+```bash
+python neutral_cascade.py --config configs/neutral_cascade.yaml --train-sentiment
+python neutral_cascade.py --config configs/neutral_cascade.yaml --fit-ood
+python neutral_cascade.py --config configs/neutral_cascade.yaml --train-neutral
+```
+
+中性模型复用五分类检查点的 GPT-2 与池化权重，用新的二分类头训练。`paths.train` 的全部样本保留，
+原标签 `2` 映射为中性，`0、1、3、4` 映射为非中性。中性检查点写到级联输出目录的
+`neutral/best.pt`，按二分类 dev Macro-F1 选择。配置中 `ood_dev` 指向独立的 OOD 验证集，
+`neutral.threshold` 控制中性决策，默认 `0.5`。
+
+```bash
+python neutral_cascade.py --config configs/neutral_cascade.yaml --validate-ood
+python neutral_cascade.py --config configs/neutral_cascade.yaml --validate
+python neutral_cascade.py --config configs/neutral_cascade.yaml --predict
+```
+
+AP-OOD 拒绝样本直接输出 `-1`。通过的样本才送入中性模型；达到中性阈值输出 `2`，其余从
+主模型对应 `0、1、3、4` 的 logits 中取最大值。无论主模型是四输出还是五输出，级联最终仍输出 `-1` 或 `0–4`。
+`--validate` 比较 AP-OOD 加主模型与完整级联的 dev Accuracy，`--predict` 只读取测试集。
+各自输出的 `dev-predictions.csv` 和
+`test-predictions.csv` 写入级联输出目录，沿用 Tab 分隔的提交格式。
 
 ## Original CS 224N Default Final Project: Build GPT-2
 

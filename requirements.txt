@@ -1,0 +1,17 @@
+numpy==1.26.4
+transformers==4.46.3
+tokenizers==0.20.3
+huggingface-hub==0.36.2
+scikit-learn==1.7.2
+PyYAML==6.0.3
+matplotlib==3.9.4
+tqdm==4.67.3
+einops==0.8.2
+sacrebleu==2.5.1
+requests==2.32.5
+filelock>=3.16,<4
+importlib-metadata>=7,<9
+safetensors>=0.4.3,<1
+datasets==3.6.0
+pandas==2.2.3
+pyarrow==19.0.1

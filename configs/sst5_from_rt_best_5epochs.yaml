@@ -1,0 +1,45 @@
+paths:
+  train: /home/GPT2-Sentiment-OOD/data/ids-sst-train.csv
+  dev: /home/GPT2-Sentiment-OOD/data/ids-sst-dev.csv
+  test: /home/GPT2-Sentiment-OOD/data/test-set.csv
+  pretrained: /home/GPT2-Sentiment-OOD/pretrained/gpt2
+  output: /hy-tmp/GPT2-Sentiment-OOD/outputs/sst_small_rt_best_sst5_5epochs
+  checkpoint: best.pt
+  log: train.log
+  metrics: metrics.csv
+  dev_out: dev-predictions.csv
+  test_out: test-predictions.csv
+model:
+  size: small
+  num_labels: 5
+  fine_tune_mode: full-model
+  max_length: 128
+  dropout: 0.3
+  pooling: attention
+  classifier: mlp
+  mlp_hidden_size: 256
+  loss: ce
+  use_rdrop: false
+  rdrop_alpha: 1.0
+training:
+  word_shuffle_prob: 0.0
+  word_shuffle_span: 6
+  device: auto
+  seed: 11711
+  epochs: 5
+  batch_size: 32
+  eval_batch_size: 128
+  eval_every_updates: 0
+  gradient_accumulation_steps: 1
+  learning_rate: 5.0e-06
+  scheduler: none
+  warmup_ratio: 0.0
+  weight_decay: 0.01
+  fp16: true
+  gradient_checkpointing: false
+  log_iteration_metrics: false
+  checkpoint_every_iterations: 0
+  iteration_metrics_at_checkpoints_only: false
+  init_from: /hy-tmp/GPT2-Sentiment-OOD/outputs/sst_small_rotten_tomatoes_finetune_batch128_500/best.pt
+ap_ood:
+  enabled: false

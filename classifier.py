@@ -483,13 +483,11 @@ def training_loss(model, ids, mask, labels, args, shuffled=None, *, return_logit
   return total, task, kl
 
 
-def train(args, *, model=None, label_map=None, selection_metric='dev_accuracy'):
+def train(args):
   from training_curves import CURVES
 
   if args.ap_ood['enabled']:
     raise ValueError('Set ap_ood.enabled=false for SST-5 training. Use --fit-ood to train the detector.')
-  if model is not None and (getattr(args, 'init_from', None) or getattr(args, 'self_supervised', None)):
-    raise ValueError('A supplied model already has its initial weights.')
   source_checkpoint = getattr(args, 'init_from', None)
   if getattr(args, 'self_supervised', None):
     if source_checkpoint:
@@ -515,6 +513,7 @@ def train(args, *, model=None, label_map=None, selection_metric='dev_accuracy'):
   for name in filenames:
     if (output / name).exists():
       raise FileExistsError(f"Existing run at {output / name}. Choose a new paths.output in the YAML.")
+  model = None
   if source_checkpoint:
     model = load_sentiment_checkpoint(args, torch.device('cpu'), checkpoint_path=source_checkpoint,
                                       initialize_lora=True, initialize_auxiliary=True)
@@ -534,40 +533,21 @@ def train(args, *, model=None, label_map=None, selection_metric='dev_accuracy'):
       print(json.dumps(vars(args), ensure_ascii=False, indent=2), file=config_file)
     log(config_json)
     try:
-      _train(args, log, metrics_file, model=model, label_map=label_map,
-             selection_metric=selection_metric, iteration_file=iteration_file)
+      _train(args, log, metrics_file, model=model, iteration_file=iteration_file)
     except Exception as error:
       log(f"Training failed: {error!r}")
       raise
-
-
-def remap_labels(data, label_map):
-  if label_map is None:
-    return data
-  try:
-    mapped = []
-    for sentence, label, sample_id in data:
-      target = label_map[label]
-      if target is not None:
-        mapped.append((sentence, target, sample_id))
-    return mapped
-  except KeyError as error:
-    raise ValueError(f"Unexpected source sentiment label: {error.args[0]}") from error
 
 
 def unlabeled_text(data):
   return [(sentence, sample_id) for sentence, _, sample_id in data]
 
 
-def _train(args, log, metrics_file, *, model=None, label_map=None, selection_metric='dev_accuracy',
-           iteration_file=None):
+def _train(args, log, metrics_file, *, model=None, iteration_file=None):
   from training_curves import update_curves, update_iteration_curves
 
   device = get_device(args)
   train_data, num_labels = load_data(args.train, 'train')
-  if label_map is not None:
-    train_data = remap_labels(train_data, label_map)
-    num_labels = len({label for _, label, _ in train_data})
   if num_labels != args.num_labels:
     raise ValueError(f"Expected {args.num_labels} sentiment labels, got {num_labels}")
   auxiliary = getattr(args, 'auxiliary_losses', AUXILIARY_LOSS_DEFAULTS)
@@ -579,7 +559,7 @@ def _train(args, log, metrics_file, *, model=None, label_map=None, selection_met
   train_dataloader = make_loader(train_data, args, shuffle=True)
   train_eval = DataLoader(train_dataloader.dataset, batch_size=args.eval_batch_size,
                           collate_fn=train_dataloader.collate_fn)
-  dev_data = remap_labels(load_data(args.dev, 'valid'), label_map)
+  dev_data = load_data(args.dev, 'valid')
   if not dev_data:
     raise ValueError('No development examples for the selected sentiment grades')
   dev_dataloader = make_loader(dev_data, args)
@@ -656,7 +636,7 @@ def _train(args, log, metrics_file, *, model=None, label_map=None, selection_met
 
   def save_if_best(metrics):
     nonlocal best_metrics
-    if best_metrics is None or metrics[selection_metric] > best_metrics[selection_metric]:
+    if best_metrics is None or metrics['dev_accuracy'] > best_metrics['dev_accuracy']:
       save_model(model, optimizer, args, metrics, scheduler)
       best_metrics = metrics
       log(f"Saved best checkpoint {args.checkpoint} for epoch {metrics['epoch']} "
@@ -823,8 +803,6 @@ def _train(args, log, metrics_file, *, model=None, label_map=None, selection_met
     return
   log(f"Training complete | best epoch {best_metrics['epoch']} | "
       f"best dev accuracy {best_metrics['dev_accuracy']:.6f} | best update {best_metrics['optimizer_steps']}")
-  if selection_metric != 'dev_accuracy':
-    log(f"Checkpoint selection | {selection_metric} {best_metrics[selection_metric]:.6f}")
 
 
 def sentiment_extensions(settings):
@@ -836,8 +814,8 @@ def sentiment_extensions(settings):
   }
 
 
-def load_sentiment_checkpoint(args, device, *, checkpoint_path=None, expected_args=None,
-                              initialize_lora=False, initialize_auxiliary=False):
+def load_sentiment_checkpoint(args, device, *, checkpoint_path=None, initialize_lora=False,
+                              initialize_auxiliary=False):
   if checkpoint_path is None:
     checkpoint_path = Path(args.output) / args.checkpoint
   saved = torch.load(checkpoint_path, map_location='cpu', weights_only=True)
@@ -857,7 +835,6 @@ def load_sentiment_checkpoint(args, device, *, checkpoint_path=None, expected_ar
   if saved_lora:
     fields.extend(('lora_rank', 'lora_alpha'))
   expected = {field: getattr(args, field) for field in fields}
-  expected.update(expected_args or {})
   for field, value in expected.items():
     if value != saved['args'].get(field):
       raise ValueError(f'Sentiment checkpoint {checkpoint_path} is incompatible with {field}')

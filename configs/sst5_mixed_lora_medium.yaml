@@ -1,0 +1,47 @@
+paths:
+  train: /home/GPT2-Sentiment-OOD/data/ids-sst-train-phrases-imdb-rotten-tomatoes.csv
+  dev: /home/GPT2-Sentiment-OOD/data/ids-sst-dev.csv
+  test: /home/GPT2-Sentiment-OOD/data/test-set.csv
+  pretrained: pretrained/gpt2-medium
+  output: /hy-tmp/GPT2-Sentiment-OOD/outputs/sst5_mixed_lora_medium
+  checkpoint: best.pt
+  log: train.log
+  metrics: metrics.csv
+  dev_out: dev-predictions.csv
+  test_out: test-predictions.csv
+model:
+  size: medium
+  num_labels: 5
+  fine_tune_mode: lora
+  max_length: 128
+  dropout: 0.3
+  pooling: attention
+  classifier: mlp
+  mlp_hidden_size: 256
+  loss: ce
+  use_rdrop: false
+  rdrop_alpha: 1.0
+  lora_rank: 8
+  lora_alpha: 16
+training:
+  word_shuffle_prob: 0.5
+  word_shuffle_span: 6
+  device: auto
+  seed: 11711
+  epochs: 3
+  batch_size: 16
+  eval_batch_size: 16
+  eval_every_updates: 0
+  gradient_accumulation_steps: 4
+  learning_rate: 5.0e-05
+  scheduler: linear
+  warmup_ratio: 0.1
+  weight_decay: 0.01
+  fp16: true
+  gradient_checkpointing: true
+  log_iteration_metrics: true
+  checkpoint_every_iterations: 500
+  iteration_metrics_at_checkpoints_only: true
+  init_from: null
+ap_ood:
+  enabled: false

@@ -391,42 +391,6 @@ python classifier.py --config configs/experiment.yaml --predict
 检测器绑定对应的 SST-5 检查点，重新训练检测器时请指定新的子目录。若使用独立混合测试文件，可将其设为
 `paths.test`。测试文件支持带 `id` 和 `sentence` 列的逗号或制表符分隔格式。
 
-## AP-OOD 与中性分类级联
-
-`configs/neutral_cascade.yaml` 的 `sentiment_config` 指向实际训练 GPT-2 Small 五分类 CE 检查点的配置。
-级联继承其训练、验证、测试和 tokenizer 设置。`sentiment_classes: 5` 使用五分类主模型，
-已有对应的 `best.pt` 和 `detector.pt` 时可直接训练中性模型。`sentiment_classes: 4` 训练
-单独的非中性头，只在训练和验证这个头时跳过原标签 `2`，并把 `0、1、3、4` 映射成四个内部索引。
-中性二分类和 AP-OOD 在两种模式下都继续使用包含中性的原训练集和验证集。
-
-四分类模式的主模型、检测器、中性模型和预测各自写入 `<output>/four-class/`，与五分类模式分开。
-首次切到四分类时按下面顺序训练，之后可以复用四分类模式下的检查点。若源 YAML 配置了
-`training.init_from`，四分类头会从该五分类检查点摘取四个对应输出；若配置了 `self_supervised`，
-则加载该实验已有的自监督主干。
-
-```bash
-python neutral_cascade.py --config configs/neutral_cascade.yaml --train-sentiment
-python neutral_cascade.py --config configs/neutral_cascade.yaml --fit-ood
-python neutral_cascade.py --config configs/neutral_cascade.yaml --train-neutral
-```
-
-中性模型复用五分类检查点的 GPT-2 与池化权重，用新的二分类头训练。`paths.train` 的全部样本保留，
-原标签 `2` 映射为中性，`0、1、3、4` 映射为非中性。中性检查点写到级联输出目录的
-`neutral/best.pt`，按二分类 dev Macro-F1 选择。配置中 `ood_dev` 指向独立的 OOD 验证集，
-`neutral.threshold` 控制中性决策，默认 `0.5`。
-
-```bash
-python neutral_cascade.py --config configs/neutral_cascade.yaml --validate-ood
-python neutral_cascade.py --config configs/neutral_cascade.yaml --validate
-python neutral_cascade.py --config configs/neutral_cascade.yaml --predict
-```
-
-AP-OOD 拒绝样本直接输出 `-1`。通过的样本才送入中性模型；达到中性阈值输出 `2`，其余从
-主模型对应 `0、1、3、4` 的 logits 中取最大值。无论主模型是四输出还是五输出，级联最终仍输出 `-1` 或 `0–4`。
-`--validate` 比较 AP-OOD 加主模型与完整级联的 dev Accuracy，`--predict` 只读取测试集。
-各自输出的 `dev-predictions.csv` 和
-`test-predictions.csv` 写入级联输出目录，沿用 Tab 分隔的提交格式。
-
 ## Original CS 224N Default Final Project: Build GPT-2
 
 This is the default final project for the Stanford CS 224N class. Please refer to the project handout on the course

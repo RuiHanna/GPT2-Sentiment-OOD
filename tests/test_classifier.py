@@ -11,7 +11,6 @@ from torch.utils.checkpoint import checkpoint
 from transformers import GPT2Config, GPT2Model
 
 import classifier
-import neutral_cascade
 from config import load_experiment
 from modules.coral import CoralHead, coral_decode, coral_loss
 
@@ -83,36 +82,6 @@ class ClassifierTests(unittest.TestCase):
     classifier.save_model(model, optimizer, args, {'epoch': 1})
     restored = classifier.load_sentiment_checkpoint(args, torch.device('cpu'))
     torch.testing.assert_close(restored(ids, mask), model.eval()(ids, mask), atol=0, rtol=0)
-
-  @patch.object(classifier, 'TQDM_DISABLE', True)
-  def test_neutral_lora_trains_from_a_dense_sentiment_checkpoint(self):
-    args = self.args
-    dense = classifier.GPT2SentimentClassifier(args)
-    with torch.no_grad():
-      dense.pooling.score.weight.fill_(0.125)
-    classifier.save_model(dense, classifier.AdamW(dense.parameters()), args, {'epoch': 1})
-    labeled = self.directory / 'sst.tsv'
-    labeled.write_text("id\tsentence\tsentiment\n" + ''.join(
-      f"X{i}\t{'ab' * (i+1)}\t{i}\n" for i in range(5)), encoding='utf-8')
-    source = self.directory / 'source.yaml'
-    defaults = yaml.safe_load((Path(__file__).resolve().parents[1] / 'configs' / 'experiment.yaml').read_text())
-    defaults['paths'].pop('pretrained_by_size', None)
-    defaults['paths'].update(pretrained=args.pretrained, output=args.output)
-    defaults['model'].update(classifier='linear', pooling='attention', loss='ce', use_rdrop=False, max_length=8)
-    defaults['training'].update(device='cpu', batch_size=5, eval_batch_size=5)
-    source.write_text(yaml.safe_dump(defaults), encoding='utf-8')
-    cascade = self.directory / 'cascade.yaml'
-    cascade.write_text(yaml.safe_dump({
-      'sentiment_config': str(source), 'output': str(self.directory / 'cascade'),
-      'neutral': {'train': str(labeled), 'dev': str(labeled), 'epochs': 1, 'classifier': 'linear',
-                  'fine_tune_mode': 'lora', 'lora_rank': 2, 'freeze_pooling': True},
-    }), encoding='utf-8')
-    config = neutral_cascade.load_config(cascade)
-    neutral_cascade.train_neutral(config)
-    saved = torch.load(Path(config.neutral.output) / 'best.pt', weights_only=True)
-    self.assertEqual(saved['args']['num_labels'], 2)
-    self.assertEqual(saved['args']['fine_tune_mode'], 'lora')
-    torch.testing.assert_close(saved['model']['pooling.score.weight'], dense.pooling.score.weight)
 
   def test_partial_fine_tuning_only_updates_selected_modules(self):
     args = self.args

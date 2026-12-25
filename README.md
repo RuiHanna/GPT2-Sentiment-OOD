@@ -330,6 +330,33 @@ python classifier.py --config configs/rotten_tomatoes_ssl.yaml
 切换目标时复制 YAML，修改 `method` 和 `paths.output`，然后重新运行预训练和分类训练。已有分类配置可以只添加
 `self_supervised` 块并指定新输出目录，保留原有的分类训练设置。
 
+### SST-5 有序辅助损失、连续分数和双向上下文
+
+以下配置可以独立开启，也可以合用两个辅助损失。五分类主损失保持 `model.loss: ce`，预测使用五分类 logits 的 argmax。训练中的 EMD² 对四个等级边界的累积概率误差平方求和。回归头和分类头共享池化表示，回归头用 Sigmoid 预测 `[0, 1]` 的连续分数，并以 MSE 监督原句。验证 loss 仍是五分类 CE，方便和已有实验对比。
+
+```yaml
+auxiliary_losses:
+  ordinal_weight: 0.3           # 设为 0 关闭 EMD²
+  intensity_weight: 1.0         # 设为 0 关闭连续分数回归
+  intensity_scores: data/sst-train-intensity.csv
+  intensity_hidden_size: 128
+
+bidirectional_encoder:
+  enabled: false                # 独立消融时开启
+  num_layers: 1
+  num_heads: 8
+  intermediate_size: 1536
+  dropout: 0.1
+```
+
+双向层位于 GPT-2 token 输出和池化之间，宽度取自 GPT-2，注意力屏蔽 padding。可用 `training.init_from` 从已有五分类 CE 检查点初始化并新增回归头或双向层。给新实验指定独立的 `paths.output`。旧配置默认关闭这些扩展。
+
+连续分数来自 [Stanford Sentiment Treebank](https://aclanthology.org/D13-1170/) 原始发布文件中的 `sentiment_labels.txt`。可从 [固定版本的公开镜像](https://github.com/333caowei/extract-stanfordSentimentTreebank/tree/1d1246888b02d5e2e03731b4ba67906113c8e601/stanfordSentimentTreebank) 获取 `datasetSentences.txt`、`datasetSplit.txt`、`dictionary.txt` 和 `sentiment_labels.txt`。脚本只匹配原始训练划分，并检查文本覆盖和五分类标签一致性。
+
+```bash
+python prepare_sst_intensity.py --original /path/to/stanfordSentimentTreebank
+```
+
 ### 混合数据训练后用原始 SST-5 短训
 
 混合数据训练完成后，在新的 YAML 中将 `training.init_from` 指向该轮最佳的 `best.pt`，将 `paths.train`

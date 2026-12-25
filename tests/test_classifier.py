@@ -11,6 +11,7 @@ from torch.utils.checkpoint import checkpoint
 from transformers import GPT2Config, GPT2Model
 
 import classifier
+import neutral_cascade
 from config import load_experiment
 from modules.coral import CoralHead, coral_decode, coral_loss
 
@@ -45,6 +46,73 @@ class ClassifierTests(unittest.TestCase):
     result['logits'].sum().backward()
     self.assertTrue(all(p.grad is None for p in model.gpt.parameters()))
     self.assertIsNotNone(model.classifier.weight.grad)
+
+  def test_lora_warm_start_and_checkpoint_round_trip(self):
+    args = self.args
+    args.num_labels = 2
+    args.freeze_pooling = True
+    args.gradient_checkpointing = True
+    args.lora_rank, args.lora_alpha, args.lora_dropout = 2, 4, 0.1
+    dense = classifier.GPT2SentimentClassifier(args).eval()
+    optimizer = classifier.AdamW(dense.parameters())
+    classifier.save_model(dense, optimizer, args, {'epoch': 0}, filename='dense.pt')
+    args.fine_tune_mode = 'lora'
+    model = classifier.load_sentiment_checkpoint(
+      args, torch.device('cpu'), checkpoint_path=self.directory / 'dense.pt', initialize_lora=True)
+    ids = torch.tensor([[0, 1, 2], [1, 1, 0]])
+    mask = torch.tensor([[1, 1, 0], [1, 1, 1]])
+    torch.testing.assert_close(model(ids, mask), dense(ids, mask), atol=0, rtol=0)
+    trainable = {name for name, p in model.named_parameters() if p.requires_grad}
+    self.assertEqual(trainable, {'classifier.weight', 'classifier.bias'} | {
+      f'gpt.gpt_layers.0.self_attention.{name}.{parameter}'
+      for name in ('query', 'value') for parameter in ('lora_a', 'lora_b')
+    })
+
+    model.train()
+    attention = model.gpt.gpt_layers[0].self_attention
+    self.assertFalse(attention.dropout.training)
+    self.assertTrue(attention.query.dropout.training)
+    with patch('models.gpt2.checkpoint', wraps=checkpoint) as checkpointed:
+      loss = model.compute_loss(model(ids, mask), torch.tensor([0, 1]))
+    checkpointed.assert_called_once()
+    loss.backward()
+    self.assertIsNone(attention.query.weight.grad)
+    self.assertTrue(torch.count_nonzero(attention.query.lora_b.grad).item())
+    optimizer = classifier.AdamW(p for p in model.parameters() if p.requires_grad)
+    optimizer.step()
+    classifier.save_model(model, optimizer, args, {'epoch': 1})
+    restored = classifier.load_sentiment_checkpoint(args, torch.device('cpu'))
+    torch.testing.assert_close(restored(ids, mask), model.eval()(ids, mask), atol=0, rtol=0)
+
+  @patch.object(classifier, 'TQDM_DISABLE', True)
+  def test_neutral_lora_trains_from_a_dense_sentiment_checkpoint(self):
+    args = self.args
+    dense = classifier.GPT2SentimentClassifier(args)
+    with torch.no_grad():
+      dense.pooling.score.weight.fill_(0.125)
+    classifier.save_model(dense, classifier.AdamW(dense.parameters()), args, {'epoch': 1})
+    labeled = self.directory / 'sst.tsv'
+    labeled.write_text("id\tsentence\tsentiment\n" + ''.join(
+      f"X{i}\t{'ab' * (i+1)}\t{i}\n" for i in range(5)), encoding='utf-8')
+    source = self.directory / 'source.yaml'
+    defaults = yaml.safe_load((Path(__file__).resolve().parents[1] / 'configs' / 'experiment.yaml').read_text())
+    defaults['paths'].pop('pretrained_by_size', None)
+    defaults['paths'].update(pretrained=args.pretrained, output=args.output)
+    defaults['model'].update(classifier='linear', pooling='attention', loss='ce', use_rdrop=False, max_length=8)
+    defaults['training'].update(device='cpu', batch_size=5, eval_batch_size=5)
+    source.write_text(yaml.safe_dump(defaults), encoding='utf-8')
+    cascade = self.directory / 'cascade.yaml'
+    cascade.write_text(yaml.safe_dump({
+      'sentiment_config': str(source), 'output': str(self.directory / 'cascade'),
+      'neutral': {'train': str(labeled), 'dev': str(labeled), 'epochs': 1, 'classifier': 'linear',
+                  'fine_tune_mode': 'lora', 'lora_rank': 2, 'freeze_pooling': True},
+    }), encoding='utf-8')
+    config = neutral_cascade.load_config(cascade)
+    neutral_cascade.train_neutral(config)
+    saved = torch.load(Path(config.neutral.output) / 'best.pt', weights_only=True)
+    self.assertEqual(saved['args']['num_labels'], 2)
+    self.assertEqual(saved['args']['fine_tune_mode'], 'lora')
+    torch.testing.assert_close(saved['model']['pooling.score.weight'], dense.pooling.score.weight)
 
   def test_partial_fine_tuning_only_updates_selected_modules(self):
     args = self.args
@@ -83,6 +151,30 @@ class ClassifierTests(unittest.TestCase):
       self.assertTrue(torch.equal(parameter, before))
     for module in trainable_modules:
       self.assertTrue(any(not torch.equal(p, trainable_before[p]) for p in module.parameters()))
+
+  def test_ood_epoch_snapshot_can_be_calibrated_separately(self):
+    args = self.args
+    args.train = str(self.directory / 'train.tsv')
+    args.dev = str(self.directory / 'dev.tsv')
+    for path, texts in ((args.train, ('aa', 'bb', 'ab')), (args.dev, ('ba', 'bbb'))):
+      Path(path).write_text("id\tsentence\tsentiment\n" + ''.join(
+          f"{i}\t{text}\t0\n" for i, text in enumerate(texts)), encoding='utf-8')
+    model = classifier.GPT2SentimentClassifier(args)
+    classifier.save_model(model, classifier.AdamW(model.parameters()), args, {'epoch': 1})
+    args.ap_ood.update(enabled=True, output='ap-ood-test', epochs=2, batch_size=3,
+                       num_heads=2, num_queries=1)
+    classifier.fit_ood(args)
+
+    folder = self.directory / 'ap-ood-test'
+    snapshots = sorted(folder.glob('detector-epoch-*.pt'))
+    self.assertEqual([p.name for p in snapshots], ['detector-epoch-001.pt', 'detector-epoch-002.pt'])
+    self.assertNotIn('threshold', torch.load(snapshots[0], weights_only=True))
+    args.ap_ood['output'] = 'ap-ood-calibration-test'
+    classifier.fit_ood(args, snapshot=snapshots[0])
+    calibrated = torch.load(self.directory / args.ap_ood['output'] / 'detector.pt', weights_only=True)
+    self.assertEqual(calibrated['epoch'], 1)
+    self.assertTrue(torch.isfinite(torch.as_tensor(calibrated['threshold'])))
+    self.assertFalse((self.directory / args.ap_ood['output'] / 'training.csv').exists())
 
   def test_m6_frozen_dropout_and_ce_rdrop(self):
     args = load_experiment(Path(__file__).resolve().parents[1] / 'configs' / 'm6.yaml')
@@ -472,6 +564,77 @@ class ClassifierTests(unittest.TestCase):
     self.assertAlmostEqual(float(history[1]['learning_rate']), expected[-1])
     saved = torch.load(self.directory / args.checkpoint, weights_only=True)
     self.assertEqual(saved['scheduler']['last_epoch'], saved['metrics']['optimizer_steps'])
+
+  @patch.object(classifier, 'TQDM_DISABLE', True)
+  def test_iteration_metrics_record_batches_and_scheduled_validation(self):
+    args = self.args
+    args.epochs, args.batch_size, args.eval_batch_size = 1, 2, 5
+    args.gradient_accumulation_steps, args.eval_every_updates = 2, 1
+    args.log_iteration_metrics = True
+    args.train = args.dev = str(self.directory / 'labeled.tsv')
+    rows = [f"X{i}\ta\t{i}\n" for i in range(5)]
+    Path(args.train).write_text("id\tsentence\tsentiment\n" + ''.join(rows), encoding='utf-8')
+    classifier.train(args)
+
+    with (self.directory / 'iteration_metrics.csv').open(encoding='utf-8') as stream:
+      metrics = list(csv.DictReader(stream))
+    self.assertEqual([(int(row['iteration']), int(row['optimizer_steps']), row['split'])
+                      for row in metrics],
+                     [(1, 0, 'train'), (2, 1, 'train'), (2, 1, 'dev'),
+                      (3, 2, 'train'), (3, 2, 'dev')])
+    for row in metrics:
+      self.assertGreater(float(row['loss']), 0)
+      self.assertTrue(0 <= float(row['accuracy']) <= 1)
+
+  @patch.object(classifier, 'TQDM_DISABLE', True)
+  def test_periodic_checkpoint_refreshes_iteration_curves(self):
+    args = self.args
+    args.epochs, args.batch_size, args.eval_batch_size = 1, 2, 5
+    args.gradient_accumulation_steps, args.eval_every_updates = 1, 0
+    args.checkpoint_every_iterations = 2
+    args.train = args.dev = str(self.directory / 'labeled.tsv')
+    rows = [f"X{i}\ta\t{i}\n" for i in range(5)]
+    Path(args.train).write_text("id\tsentence\tsentiment\n" + ''.join(rows), encoding='utf-8')
+    classifier.train(args)
+
+    self.assertIn("Saved last.pt and iteration curves at iteration 2",
+                  (self.directory / args.log).read_text(encoding='utf-8'))
+    saved = torch.load(self.directory / 'last.pt', weights_only=True)
+    self.assertEqual(saved['metrics']['iteration'], 3)
+    self.assertEqual(saved['metrics']['optimizer_steps'], 3)
+    self.assertTrue((self.directory / args.checkpoint).is_file())
+    for metric in ('loss', 'accuracy'):
+      curve = self.directory / f'iteration_{metric}_curve.png'
+      self.assertTrue(curve.read_bytes().startswith(b'\x89PNG\r\n\x1a\n'))
+    with (self.directory / 'iteration_metrics.csv').open(encoding='utf-8') as stream:
+      dev_iterations = [int(row['iteration']) for row in csv.DictReader(stream) if row['split'] == 'dev']
+    self.assertEqual(dev_iterations, [2, 3])
+
+  @patch.object(classifier, 'TQDM_DISABLE', True)
+  def test_checkpoint_only_iteration_metrics_skip_extra_batches_and_validations(self):
+    args = self.args
+    args.epochs, args.batch_size, args.eval_batch_size = 2, 2, 5
+    args.gradient_accumulation_steps, args.eval_every_updates = 1, 1
+    args.checkpoint_every_iterations = 4
+    args.iteration_metrics_at_checkpoints_only = True
+    args.train = args.dev = str(self.directory / 'labeled.tsv')
+    rows = [f"X{i}\ta\t{i}\n" for i in range(5)]
+    Path(args.train).write_text("id\tsentence\tsentiment\n" + ''.join(rows), encoding='utf-8')
+    classifier.train(args)
+
+    with (self.directory / 'iteration_metrics.csv').open(encoding='utf-8') as stream:
+      metrics = list(csv.DictReader(stream))
+    self.assertEqual([(int(row['iteration']), row['split']) for row in metrics],
+                     [(4, 'train'), (4, 'dev')])
+    self.assertGreater(float(metrics[0]['loss']), 0)
+    self.assertTrue(0 <= float(metrics[0]['accuracy']) <= 1)
+    saved = torch.load(self.directory / 'last.pt', weights_only=True)
+    self.assertEqual(saved['metrics']['iteration'], 4)
+    best = torch.load(self.directory / args.checkpoint, weights_only=True)
+    self.assertEqual(best['metrics']['iteration'], 4)
+    self.assertFalse((self.directory / 'loss_curve.png').exists())
+    self.assertTrue((self.directory / 'iteration_loss_curve.png').is_file())
+    self.assertTrue((self.directory / 'iteration_accuracy_curve.png').is_file())
 
   @patch.object(classifier, 'TQDM_DISABLE', True)
   def test_partial_accumulation_and_prediction(self):

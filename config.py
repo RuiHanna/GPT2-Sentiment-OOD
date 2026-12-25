@@ -16,9 +16,16 @@ from utils import CONFIG_NAME, hf_bucket_url, cached_path, is_remote_url
 
 GPT2_SIZES = ('small', 'medium', 'large', 'xl')
 ROUTING_DEFAULTS = dict(routing_iterations=2, routing_num_capsules=8, routing_dim=64)
+ADAPTATION_DEFAULTS = dict(freeze_pooling=False, lora_rank=8, lora_alpha=16.0, lora_dropout=0.0)
+AUXILIARY_LOSS_DEFAULTS = dict(ordinal_weight=0.0, intensity_weight=0.0,
+                               intensity_scores=None, intensity_hidden_size=128)
+BIDIRECTIONAL_DEFAULTS = dict(enabled=False, num_layers=1, num_heads=8,
+                              intermediate_size=1536, dropout=0.1)
 AP_OOD_DEFAULTS = dict(enabled=False, output='ap-ood', aux_train=[], epochs=5,
                        batch_size=16, learning_rate=0.001, num_heads=32, num_queries=2,
-                       beta=1.0, aux_weight=1.0, id_acceptance=0.95, threshold=None)
+                       beta=1.0, aux_weight=1.0, id_acceptance=0.95, threshold=None,
+                       ambiguity_band=0.0, sentiment_min_margin=0.20,
+                       decision_rule='band')
 
 
 def validate_ap_ood(ood):
@@ -27,7 +34,8 @@ def validate_ap_ood(ood):
   for key in ('epochs', 'batch_size', 'num_heads', 'num_queries'):
     if type(ood[key]) is not int or ood[key] < (2 if key == 'batch_size' else 1):
       raise ValueError(f'Invalid ap_ood.{key}: {ood[key]}')
-  for key in ('learning_rate', 'beta', 'aux_weight', 'id_acceptance', 'threshold'):
+  for key in ('learning_rate', 'beta', 'aux_weight', 'id_acceptance', 'threshold',
+              'ambiguity_band', 'sentiment_min_margin'):
     value = ood[key]
     if key == 'threshold' and value is None:
       continue
@@ -35,6 +43,12 @@ def validate_ap_ood(ood):
       raise ValueError(f'ap_ood.{key} must be a finite nonnegative number')
   if ood['learning_rate'] == 0 or not 0 < ood['id_acceptance'] <= 1:
     raise ValueError('ap_ood requires learning_rate > 0 and 0 < id_acceptance <= 1')
+  if not 0 < ood['sentiment_min_margin'] <= 1:
+    raise ValueError('ap_ood.sentiment_min_margin must be in (0, 1]')
+  if ood['decision_rule'] not in ('band', 'lower_ambiguity'):
+    raise ValueError('ap_ood.decision_rule must be band or lower_ambiguity')
+  if ood['decision_rule'] == 'lower_ambiguity' and (not ood['enabled'] or not ood['ambiguity_band']):
+    raise ValueError('lower_ambiguity requires ap_ood.enabled and a positive ambiguity_band')
   if not isinstance(ood['aux_train'], list) or any(
       not isinstance(path, str) or not path.strip() for path in ood['aux_train']):
     raise ValueError('ap_ood.aux_train must be a list of file paths')
@@ -69,6 +83,56 @@ def load_self_supervised(settings):
   return options
 
 
+def validate_fine_tuning(args):
+  if args.fine_tune_mode not in ('last-linear-layer', 'full-model', 'last-n-layers', 'lora'):
+    raise ValueError(f"Unknown fine_tune_mode: {args.fine_tune_mode}")
+  if args.fine_tune_mode == 'last-n-layers' and (
+      type(args.trainable_last_n_layers) is not int or args.trainable_last_n_layers < 1):
+    raise ValueError('model.trainable_last_n_layers must be a positive integer')
+  for field in ('keep_frozen_dropout', 'freeze_pooling'):
+    if type(getattr(args, field, False)) is not bool:
+      raise ValueError(f'model.{field} must be a boolean')
+  if type(args.lora_rank) is not int or args.lora_rank < 1:
+    raise ValueError('model.lora_rank must be a positive integer')
+  if (type(args.lora_alpha) not in (int, float) or not math.isfinite(args.lora_alpha)
+      or args.lora_alpha <= 0):
+    raise ValueError('model.lora_alpha must be finite and positive')
+  if type(args.lora_dropout) not in (int, float) or not 0 <= args.lora_dropout < 1:
+    raise ValueError('model.lora_dropout must be in [0, 1)')
+
+
+def load_options(settings, name, defaults):
+  options = settings.get(name, {})
+  if not isinstance(options, dict) or options.keys() - defaults.keys():
+    raise ValueError(f'Invalid {name} options, expected keys from {", ".join(defaults)}')
+  return {**defaults, **options}
+
+
+def validate_sentiment_extensions(args):
+  auxiliary = args.auxiliary_losses
+  for key in ('ordinal_weight', 'intensity_weight'):
+    value = auxiliary[key]
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+      raise ValueError(f'auxiliary_losses.{key} must be a finite nonnegative number')
+  if (auxiliary['ordinal_weight'] or auxiliary['intensity_weight']) and (
+      args.loss != 'ce' or args.num_labels != 5):
+    raise ValueError('Auxiliary losses require five-class cross entropy')
+  if type(auxiliary['intensity_hidden_size']) is not int or auxiliary['intensity_hidden_size'] < 1:
+    raise ValueError('auxiliary_losses.intensity_hidden_size must be a positive integer')
+  scores = auxiliary['intensity_scores']
+  if auxiliary['intensity_weight'] and (not isinstance(scores, str) or not scores.strip()):
+    raise ValueError('Set auxiliary_losses.intensity_scores for continuous supervision')
+
+  encoder = args.bidirectional_encoder
+  if type(encoder['enabled']) is not bool:
+    raise ValueError('bidirectional_encoder.enabled must be a boolean')
+  for key in ('num_layers', 'num_heads', 'intermediate_size'):
+    if type(encoder[key]) is not int or encoder[key] < 1:
+      raise ValueError(f'bidirectional_encoder.{key} must be a positive integer')
+  if type(encoder['dropout']) not in (int, float) or not 0 <= encoder['dropout'] < 1:
+    raise ValueError('bidirectional_encoder.dropout must be in [0, 1)')
+
+
 def load_experiment(path=None):
   """Read the SST experiment settings into the starter code's argument namespace."""
   if path is None:
@@ -77,7 +141,7 @@ def load_experiment(path=None):
     settings = yaml.safe_load(stream)
   paths = settings['paths'].copy()
   pretrained_by_size = paths.pop('pretrained_by_size', None)
-  model = {**ROUTING_DEFAULTS, 'trainable_last_n_layers': 4, **settings['model']}
+  model = {**ROUTING_DEFAULTS, **ADAPTATION_DEFAULTS, 'trainable_last_n_layers': 4, **settings['model']}
   size = model.pop('size', 'small')
   if size not in GPT2_SIZES:
     raise ValueError(f"Unknown GPT-2 size: {size}. Choose from {', '.join(GPT2_SIZES)}")
@@ -87,10 +151,16 @@ def load_experiment(path=None):
     raise ValueError(f'No local pretrained directory configured for GPT-2 {size}')
   training = {'scheduler': 'none', 'warmup_ratio': 0.0, 'eval_every_updates': 0,
               'init_from': None, 'word_shuffle_prob': 0.0, 'word_shuffle_span': 4,
+              'log_iteration_metrics': False,
+              'checkpoint_every_iterations': 0,
+              'iteration_metrics_at_checkpoints_only': False,
               **settings['training']}
   args = SimpleNamespace(**paths, **model, **training, model_size=size)
   args.ap_ood = {**AP_OOD_DEFAULTS, **settings.get('ap_ood', {})}
   args.self_supervised = load_self_supervised(settings.get('self_supervised'))
+  args.auxiliary_losses = load_options(settings, 'auxiliary_losses', AUXILIARY_LOSS_DEFAULTS)
+  args.bidirectional_encoder = load_options(settings, 'bidirectional_encoder', BIDIRECTIONAL_DEFAULTS)
+  validate_sentiment_extensions(args)
   validate_ap_ood(args.ap_ood)
   if args.pooling not in ('last_token', 'attention', 'heinsen'):
     raise ValueError(f"Unknown pooling mode: {args.pooling}")
@@ -106,24 +176,28 @@ def load_experiment(path=None):
       raise ValueError("model.mlp_hidden_size must be a positive integer for the MLP head")
   if args.loss not in ('ce', 'coral'):
     raise ValueError(f"Unknown loss: {args.loss}")
+  if args.ap_ood['enabled'] and args.ap_ood['ambiguity_band'] and args.loss != 'ce':
+    raise ValueError('ap_ood.ambiguity_band requires a cross-entropy sentiment classifier')
   if type(args.use_rdrop) is not bool:
     raise ValueError("model.use_rdrop must be a boolean")
   if (type(args.rdrop_alpha) not in (int, float) or not math.isfinite(args.rdrop_alpha)
       or args.rdrop_alpha < 0):
     raise ValueError("model.rdrop_alpha must be a finite nonnegative number")
-  if args.fine_tune_mode not in ('last-linear-layer', 'full-model', 'last-n-layers'):
-    raise ValueError(f"Unknown fine_tune_mode: {args.fine_tune_mode}")
-  if args.fine_tune_mode == 'last-n-layers' and (
-      type(args.trainable_last_n_layers) is not int or args.trainable_last_n_layers < 1):
-    raise ValueError('model.trainable_last_n_layers must be a positive integer')
-  if type(model.get('keep_frozen_dropout', False)) is not bool:
-    raise ValueError('model.keep_frozen_dropout must be a boolean')
+  validate_fine_tuning(args)
   if type(args.seed) is not int or not 0 <= args.seed < 2**32:
     raise ValueError('training.seed must be an integer in [0, 2**32)')
   if min(args.batch_size, args.eval_batch_size, args.gradient_accumulation_steps, args.epochs, args.max_length) < 1:
     raise ValueError("Batch size, accumulation steps, epochs and max_length must be positive")
   if type(args.eval_every_updates) is not int or args.eval_every_updates < 0:
     raise ValueError("training.eval_every_updates must be a nonnegative integer")
+  if type(args.log_iteration_metrics) is not bool:
+    raise ValueError("training.log_iteration_metrics must be a boolean")
+  if type(args.checkpoint_every_iterations) is not int or args.checkpoint_every_iterations < 0:
+    raise ValueError("training.checkpoint_every_iterations must be a nonnegative integer")
+  if type(args.iteration_metrics_at_checkpoints_only) is not bool:
+    raise ValueError("training.iteration_metrics_at_checkpoints_only must be a boolean")
+  if args.iteration_metrics_at_checkpoints_only and not args.checkpoint_every_iterations:
+    raise ValueError("Checkpoint-only iteration metrics require training.checkpoint_every_iterations")
   if args.init_from is not None and (not isinstance(args.init_from, str) or not args.init_from.strip()):
     raise ValueError("training.init_from must be a checkpoint path or null")
   if type(args.word_shuffle_prob) not in (int, float) or not 0 <= args.word_shuffle_prob <= 1:

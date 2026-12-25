@@ -17,7 +17,8 @@ from sklearn.metrics import roc_auc_score
 from tqdm import tqdm
 
 import classifier as c
-from config import validate_ap_ood
+from config import ADAPTATION_DEFAULTS, validate_ap_ood, validate_fine_tuning
+from modules.lora import load_with_new_adapters
 from ood import load_aux_data, load_detector, token_features
 
 
@@ -51,7 +52,9 @@ def load_config(path):
     validate_ap_ood(sentiment.ap_ood)
 
     neutral_config = settings.get("neutral", {})
-    unknown = neutral_config.keys() - {"threshold", "epochs", "learning_rate"}
+    adaptation_keys = {"fine_tune_mode", *ADAPTATION_DEFAULTS}
+    override_keys = adaptation_keys | {"classifier", "train", "dev"}
+    unknown = neutral_config.keys() - ({"threshold", "epochs", "learning_rate"} | override_keys)
     if unknown:
         raise ValueError(f"Unexpected neutral keys: {', '.join(sorted(unknown))}")
     threshold = neutral_config.get("threshold", 0.5)
@@ -87,6 +90,19 @@ def load_config(path):
     neutral.ap_ood = {**sentiment.ap_ood, "enabled": False}
     neutral.epochs = epochs
     neutral.learning_rate = learning_rate
+    for key in override_keys & neutral_config.keys():
+        setattr(neutral, key, neutral_config[key])
+    validate_fine_tuning(neutral)
+    if neutral.classifier not in ("linear", "mlp"):
+        raise ValueError("neutral.classifier must be linear or mlp.")
+    for split in ("train", "dev"):
+        path = getattr(neutral, split)
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError(f"neutral.{split} must be a nonempty file path.")
+    if sentiment.fine_tune_mode == "lora" and (
+            neutral.fine_tune_mode != "lora"
+            or (neutral.lora_rank, neutral.lora_alpha) != (sentiment.lora_rank, sentiment.lora_alpha)):
+        raise ValueError("A LoRA sentiment source requires matching LoRA mode, rank and alpha for neutral training.")
     ood_dev = settings.get("ood_dev")
     return CascadeConfig(sentiment, initialization, neutral, output, threshold,
                          Path(ood_dev) if ood_dev else None)
@@ -111,7 +127,7 @@ def initialize_four_class(args, source):
         raise ValueError("Choose either training.init_from or self_supervised in sentiment_config.")
     if source.init_from:
         original = c.load_sentiment_checkpoint(source, torch.device("cpu"),
-                                              checkpoint_path=source.init_from)
+                                               checkpoint_path=source.init_from, initialize_lora=True)
         model = c.GPT2SentimentClassifier(args)
         state = original.state_dict()
         head = "classifier.2" if args.classifier == "mlp" else "classifier"
@@ -125,7 +141,7 @@ def initialize_four_class(args, source):
         from pretrain_reviews import backbone_path, load_pretrained_backbone
 
         model = c.GPT2SentimentClassifier(args)
-        model.gpt.load_state_dict(load_pretrained_backbone(source))
+        load_with_new_adapters(model.gpt, load_pretrained_backbone(source))
         args.four_class_init_from = str(backbone_path(source))
         return model
     return None
@@ -148,7 +164,7 @@ def train_neutral(config):
     args.neutral_source_digest = digest
     source_model = load_main(source, torch.device("cpu"))
     model = c.GPT2SentimentClassifier(args)
-    model.gpt.load_state_dict(source_model.gpt.state_dict())
+    load_with_new_adapters(model.gpt, source_model.gpt.state_dict())
     if model.pooling is not None:
         model.pooling.load_state_dict(source_model.pooling.state_dict())
     del source_model

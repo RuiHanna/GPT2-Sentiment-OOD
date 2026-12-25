@@ -1,4 +1,4 @@
-"""根据原始 SST 测试集中的文本判断混合测试集样本是否为 OOD。
+"""将原始 SST 测试句子及其词序变体计为 ID，评估混合测试集上的 OOD 检测。
 
 只用于评估已有预测，不需要模型、GPU 或第三方 Python 库。
 从项目根目录运行：python evaluate_ood.py
@@ -7,12 +7,15 @@
 
 # ==================== 修改这里的三个文件路径 ====================
 PREDICTION_PATH = "outputs/sst_small_attention_mlp_ce/ap-ood-quora-aux/test-predictions.csv"
-MIXED_TEST_PATH = "data/sst-mixed-test.tsv"
+MIXED_TEST_PATH = "data/test-set.csv"
 SST_TEST_PATH = "data/ids-sst-test-student.csv"
+SST_TRAIN_PATH = "data/ids-sst-train.csv"
 # ===============================================================
 
 import csv
-from collections import Counter
+import re
+import unicodedata
+from collections import Counter, defaultdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -39,6 +42,32 @@ def normalize(text):
     return " ".join(text.casefold().split())
 
 
+def word_order_signature(normalized):
+    """忽略词序和标点的位置，保留词、标点及其出现次数。"""
+    return tuple(sorted(re.findall(r"\w+(?:['’-]\w+)*|[^\w\s]", normalized)))
+
+
+def alphanumeric_words(text):
+    """与混合测试集中的 SST 训练句变体使用同样的词序比较单位。"""
+    return tuple(word for word in unicodedata.normalize("NFKC", text).casefold().split() if word.isalnum())
+
+
+def shuffled_train_texts(texts, sst_train_path):
+    source_orders = defaultdict(set)
+    for row in read_table(sst_train_path, ["sentence"]):
+        words = alphanumeric_words(row["sentence"])
+        if len(words) >= 2:
+            source_orders[tuple(sorted(words))].add(words)
+
+    matched = set()
+    for text in texts:
+        words = alphanumeric_words(text)
+        originals = source_orders.get(tuple(sorted(words)))
+        if originals and words not in originals:
+            matched.add(text)
+    return matched
+
+
 def unique_ids(rows, name):
     ids = [row["id"].strip() for row in rows]
     if len(ids) != len(set(ids)):
@@ -61,7 +90,7 @@ def write_error_report(path, errors, *,
         temporary_path.replace(path)
 
 
-def evaluate(prediction_path, mixed_test_path, sst_test_path):
+def evaluate(prediction_path, mixed_test_path, sst_test_path, *, sst_train_path=SST_TRAIN_PATH):
     original = read_table(sst_test_path, ["sentence"])
     mixed = read_table(mixed_test_path, ["id", "sentence"])
     predictions = read_table(prediction_path, ["id", "Predicted_Sentiment"])
@@ -75,6 +104,15 @@ def evaluate(prediction_path, mixed_test_path, sst_test_path):
     ambiguous = [s for s, count in original_counts.items() if mixed_counts[s] > count]
     if ambiguous:
         raise ValueError(f"有 {len(ambiguous)} 种文本同时可能对应原始样本及新增样本，无法可靠判断所属分布")
+    original_signatures = {word_order_signature(text) for text in original_counts}
+    added_texts = mixed_counts.keys() - original_counts.keys()
+    shuffled_id_texts = {
+        text for text in added_texts
+        if word_order_signature(text) in original_signatures
+    }
+    if sst_train_path is not None:
+        shuffled_id_texts.update(shuffled_train_texts(added_texts, sst_train_path))
+    shuffled_id_count = sum(mixed_counts[text] for text in shuffled_id_texts)
 
     mixed_ids = unique_ids(mixed, "混合测试集")
     prediction_ids = unique_ids(predictions, "预测文件")
@@ -91,12 +129,13 @@ def evaluate(prediction_path, mixed_test_path, sst_test_path):
         predicted[sample_id] = label
 
     # 以 OOD 为正类：真阳性 TP、假阴性 FN、假阳性 FP、真阴性 TN。
-    tp = fn = fp = tn = 0
+    tp = fn = fp = tn = shuffled_rejected = 0
     errors = []
     for row, sample_id in zip(mixed, mixed_ids):
         sentence = row["sentence"]
         label = predicted[sample_id]
-        true_ood = normalize(sentence) not in original_counts
+        text = normalize(sentence)
+        true_ood = text not in original_counts and text not in shuffled_id_texts
         pred_ood = label == -1
         if true_ood:
             if pred_ood:
@@ -106,15 +145,19 @@ def evaluate(prediction_path, mixed_test_path, sst_test_path):
                 errors.append(("FN", sample_id, sentence, label))
         elif pred_ood:
             fp += 1
+            shuffled_rejected += int(text in shuffled_id_texts)
             errors.append(("FP", sample_id, sentence, label))
         else:
             tn += 1
 
     n = len(mixed)
-    assert tn + fp == len(original)
+    assert tn + fp == len(original) + shuffled_id_count
     prediction_file = Path(prediction_path)
     report_path = prediction_file.with_name(f"{prediction_file.stem}-ood-errors.csv")
-    if report_path.resolve() in (Path(mixed_test_path).resolve(), Path(sst_test_path).resolve()):
+    input_paths = [mixed_test_path, sst_test_path]
+    if sst_train_path is not None:
+        input_paths.append(sst_train_path)
+    if report_path.resolve() in {Path(path).resolve() for path in input_paths}:
         raise ValueError(f"错误样本报告路径与输入文件冲突：{report_path}")
     write_error_report(report_path, errors)
 
@@ -122,6 +165,7 @@ def evaluate(prediction_path, mixed_test_path, sst_test_path):
     print("测试集构成")
     print(f"混合测试集：{n} 条")
     print(f"正常影评 ID：{tn + fp} 条（{percentage(tn + fp, n)}）")
+    print(f"其中 SST 词序变体：{shuffled_id_count} 条")
     print(f"分布外 OOD：{tp + fn} 条（{percentage(tp + fn, n)}）")
     print(f"预测为 -1：{tp + fp} 条（{percentage(tp + fp, n)}）")
     print("\nOOD 检测混淆矩阵（以 OOD 为正类）")
@@ -137,6 +181,12 @@ def evaluate(prediction_path, mixed_test_path, sst_test_path):
     print(f"OOD 漏检率：                    {percentage(fn, tp + fn)}")
     print(f"ID 接受率：                     {percentage(tn, tn + fp)}")
     print(f"ID 误拒率：                     {percentage(fp, tn + fp)}")
+    shuffled_accepted = shuffled_id_count - shuffled_rejected
+    print("\nSST 词序打乱句 ID 判定")
+    print(f"正确接受为 ID：{shuffled_accepted}/{shuffled_id_count}"
+          f"（{percentage(shuffled_accepted, shuffled_id_count)}）")
+    print(f"误拒为 OOD：  {shuffled_rejected}/{shuffled_id_count}"
+          f"（{percentage(shuffled_rejected, shuffled_id_count)}）")
     if tp + fn and tn + fp:
         balanced_accuracy = (tp / (tp + fn) + tn / (tn + fp)) / 2
         print(f"平衡准确率 Balanced Accuracy：  {balanced_accuracy:.2%}")
@@ -144,7 +194,9 @@ def evaluate(prediction_path, mixed_test_path, sst_test_path):
     print("以上是 OOD 检测指标。原始 SST 测试集没有情感真值标签，")
     print("因此无法仅凭这三个文件计算五分类情感准确率。")
     print(f"OOD 错误样本已保存：{report_path}（漏检 {fn} 条，误检 {fp} 条）")
-    return {"TP": tp, "FN": fn, "FP": fp, "TN": tn}
+    return {"TP": tp, "FN": fn, "FP": fp, "TN": tn,
+            "shuffled_total": shuffled_id_count, "shuffled_accepted": shuffled_accepted,
+            "shuffled_rejected": shuffled_rejected}
 
 
 if __name__ == "__main__":

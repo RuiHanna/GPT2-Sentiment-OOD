@@ -111,7 +111,7 @@ def probe(options, detector_dir, proxy_file):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default="configs/experiment_yrh.yaml")
+    parser.add_argument("--config", default="configs/experiment.yaml")
     parser.add_argument("--submission", help="实际上传的两列预测文件路径，默认读取 AP-OOD 测试预测")
     parser.add_argument("--probe", action="store_true", help="仅对 SST dev 和独立 OOD 代理集推理")
     parser.add_argument("--proxy", default="data/quora-dev.csv", help="独立 OOD 验证文本，支持 txt 或带 sentence / sentence1 列的表格")
